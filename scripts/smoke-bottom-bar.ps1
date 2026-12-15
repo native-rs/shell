@@ -48,6 +48,10 @@ public static class TaskbarSmoke {
     [DllImport("user32.dll")] static extern bool GetCursorPos(out Point pos);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] static extern uint SendInput(uint count, Input[] input, int size);
+    [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
+    static IntPtr LastClicked;
+    static long LastClickTick;
+    public static long LastSameButtonGapMs { get; private set; }
 
     static Point SeenCursor;
     static bool SavedCursor;
@@ -109,14 +113,26 @@ public static class TaskbarSmoke {
         if (Owner(parent)!=process || Class(parent)!=PreviewClass) return false;
         IntPtr h=Button(parent,process,tag);
         Rect bounds;
-        if (h==IntPtr.Zero || !IsWindowEnabled(h) || !GetWindowRect(h,out bounds)) return false;
+        if (h==IntPtr.Zero || !IsWindowEnabled(h)) return false;
+        // These are deliberate separate actions, not a double-click on BS_OWNERDRAW.
+        // On repeated clicks wait outside the OS window for WM_LBUTTONDBLCLK, then recheck the owned HWND.
+        if (h==LastClicked) {
+            long remaining=GetDoubleClickTime()+75L-(Environment.TickCount64-LastClickTick);
+            if (remaining>0) System.Threading.Thread.Sleep(checked((int)remaining));
+        }
+        if (Button(parent,process,tag)!=h || !IsWindowEnabled(h) || !GetWindowRect(h,out bounds)) return false;
         if (!SavedCursor) SavedCursor=GetCursorPos(out SeenCursor);
         var point=new Point { X=(bounds.Left+bounds.Right)/2, Y=(bounds.Top+bounds.Bottom)/2 };
         if (!SetCursorPos(point.X,point.Y) || WindowFromPoint(point)!=h || Button(parent,process,tag)!=h) return false;
         var input=new Input[2];
         input[0].Event.Flags=0x0002; // real mouse down and up, only on the owned synthetic surface
         input[1].Event.Flags=0x0004;
-        return SendInput(2,input,Marshal.SizeOf(typeof(Input)))==2;
+        long beforeInput=Environment.TickCount64;
+        if (SendInput(2,input,Marshal.SizeOf(typeof(Input)))!=2) return false;
+        LastSameButtonGapMs=h==LastClicked ? beforeInput-LastClickTick : -1;
+        LastClickTick=beforeInput;
+        LastClicked=h;
+        return true;
     }
     public static bool CloseOwned(IntPtr hwnd,uint process) {
         return Owner(hwnd)==process && Class(hwnd)==PreviewClass && PostMessage(hwnd,0x0010,UIntPtr.Zero,IntPtr.Zero);
@@ -248,7 +264,18 @@ try {
     $proof['real_click_minimized']=$true
     $null=Wait-For 'owned minimized task button still exists' { Find-Task $title }
     if (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,$title)) { throw 'Could not click the owned minimized task.' }
-    $null=Wait-For 'actual fixture restores from a button click' { ![TaskbarSmoke]::IsIconic($fixtureHwnd) }
+    $proof['windows_double_click_time_ms']=[TaskbarSmoke]::GetDoubleClickTime()
+    $proof['restore_same_button_gap_ms']=[TaskbarSmoke]::LastSameButtonGapMs
+    if ($proof.restore_same_button_gap_ms -ge 0 -and $proof.restore_same_button_gap_ms -le $proof.windows_double_click_time_ms) {
+        throw 'Restore input was not a separate click by the Windows double-click interval.'
+    }
+    try {
+        $null=Wait-For 'actual fixture restores from a button click' { ![TaskbarSmoke]::IsIconic($fixtureHwnd) }
+    } finally {
+        $proof['restore_target_iconic']=[TaskbarSmoke]::IsIconic($fixtureHwnd)
+        $proof['restore_task_caption']=[TaskbarSmoke]::Caption($hwnd,$preview.Id,$title)
+        $proof['foreground_after_restore_click']=[TaskbarSmoke]::GetForegroundWindow().ToInt64()
+    }
     $proof['real_click_restored']=$true
     # Foreground approval is OS policy. Never simulate focus workarounds in the product.
     $proof['windows_granted_foreground_on_restore']=([TaskbarSmoke]::GetForegroundWindow() -eq $fixtureHwnd)
