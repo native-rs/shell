@@ -1,0 +1,71 @@
+name: Shell running windows preview proof
+
+on:
+  push:
+    branches: [qa/running-windows-preview]
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/running-windows-preview'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Confirm the exact approved parity slice and its Windows test source
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=f38ce8eaf182809cc11b7d55c0ddd31f94cb295f
+          git merge-base --is-ancestor "$base" HEAD
+          expected=$'.github/workflows/running-windows-preview.yml\nCargo.toml\ndocs/running-windows-preview.md\nscripts/smoke-taskbar-preview.ps1\nsrc/main.rs\nsrc/taskbar_model.rs\nsrc/taskbar_win.rs'
+          [[ "$(git diff --name-only "$base" HEAD)" == "$expected" ]]
+          [[ "$(git rev-parse HEAD:src/taskbar_model.rs)" == aca5909dfd7800f20a6f5efed7f7e8cf9b2218c8 ]]
+          [[ "$(git rev-parse HEAD:src/taskbar_win.rs)" == 53bf8a48a78df3dcc9ecd31757806221d6163409 ]]
+          git diff --exit-code HEAD -- Cargo.toml Cargo.lock src scripts
+      - id: binary
+        name: Build the candidate Shell command on hosted Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Refusing a non-hosted desktop' }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { throw 'Could not pin Rust' }
+          cargo +1.100.1 build --locked --bin Shell
+          if ($LASTEXITCODE) { throw 'Shell debug build failed' }
+      - name: Test only real owned fixture windows, stale HWND rejection and unchanged stock shell
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/shell-running-windows-evidence"
+          $log = Join-Path $evidence.FullName 'owned-win32-fixture.txt'
+          cargo +1.100.1 test --locked taskbar_win::tests::real_fixture_windows -- --exact --ignored --nocapture --test-threads=1 2>&1 |
+            Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { throw 'Owned Windows taskbar fixture failed' }
+          if (!(Select-String -LiteralPath $log -Pattern '^test taskbar_win::tests::real_fixture_windows .*' -Quiet) -or
+              !(Select-String -LiteralPath $log -Pattern '^test result: ok\. 1 passed;' -Quiet)) {
+            throw 'The exact ignored live fixture did not run and pass'
+          }
+      - name: Observe opt-in preview, owned window appearance and invalid HWND removal
+        if: always() && steps.binary.outcome == 'success'
+        shell: powershell
+        timeout-minutes: 3
+        run: |
+          & powershell.exe -NoProfile -STA -File ./scripts/smoke-taskbar-preview.ps1 -Exe target/debug/Shell.exe -Output "$env:RUNNER_TEMP/shell-running-windows-evidence"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shell-running-windows-qa-evidence
+          path: ${{ runner.temp }}/shell-running-windows-evidence
+          if-no-files-found: warn

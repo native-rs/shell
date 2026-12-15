@@ -8,6 +8,10 @@ mod catalog;
 mod platform;
 #[cfg(any(windows, test))]
 mod prefs;
+#[cfg(any(windows, test))]
+mod taskbar_model;
+#[cfg(windows)]
+mod taskbar_win;
 #[cfg(windows)]
 mod ui;
 
@@ -34,7 +38,16 @@ fn main() {
     let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let _instance = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
     if !already {
-        ui::run();
+        if std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--running-windows-preview")
+        {
+            if let Err(error) = taskbar_win::show_preview() {
+                eprintln!("Не удалось открыть список окон: {error}");
+            }
+        } else {
+            ui::run();
+        }
     }
 }
 
