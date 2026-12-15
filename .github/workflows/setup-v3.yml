@@ -1,0 +1,82 @@
+name: Shell V3 packaging pilot
+on:
+  push:
+    branches: [main, installer/v3-pilot]
+    paths:
+      - '.github/workflows/setup-v3.yml'
+      - 'installer/**'
+      - 'scripts/*setup-v3.ps1'
+      - 'scripts/smoke-windows.ps1'
+      - 'src/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - 'assets/native-mark.ico'
+  pull_request:
+    paths:
+      - '.github/workflows/setup-v3.yml'
+      - 'installer/**'
+      - 'scripts/*setup-v3.ps1'
+      - 'scripts/smoke-windows.ps1'
+      - 'src/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - 'assets/native-mark.ico'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NATIVE_SETUP_REV: 6ea46237316e0280f25d5ad70cd5cfb167760852
+
+jobs:
+  pilot:
+    if: github.repository == 'native-rs/shell' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: native-rs/sdk
+          ref: ${{ env.NATIVE_SETUP_REV }}
+          path: .native-sdk
+          persist-credentials: false
+      - name: Build the verified shared V3 engine and standalone Shell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = (& git -C .native-sdk rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $commit -cne $env:NATIVE_SETUP_REV) { throw 'Wrong shared installer revision.' }
+          & cargo build --locked --release --manifest-path .native-sdk/Cargo.toml -p native-setup --bin native-setup
+          if ($LASTEXITCODE -ne 0) { throw 'Shared V3 build failed.' }
+          & cargo build --locked --release --bin Shell
+          if ($LASTEXITCODE -ne 0) { throw 'Standalone Shell build failed.' }
+      - name: Pack the standalone launcher with shared V3
+        run: |
+          ./scripts/pack-setup-v3.ps1 -NativeSetup .native-sdk/target/release/native-setup.exe -Shell target/release/Shell.exe -Output v3-pilot
+      - name: Observe cancel, only-manual launch, Explorer fallback and uninstall
+        timeout-minutes: 5
+        run: |
+          $assets = @(Get-ChildItem -LiteralPath 'v3-pilot' -Filter 'Shell-Setup-*-x64.exe')
+          if ($assets.Count -ne 1) { throw 'Expected one staged Shell setup.' }
+          ./scripts/smoke-setup-v3.ps1 -Setup $assets[0].FullName -Binary target/release/Shell.exe -Evidence v3-evidence
+      - uses: actions/upload-artifact@v5
+        with:
+          name: shell-v3-unsigned-pilot-not-for-release
+          path: |
+            v3-pilot/Shell-Setup-*-x64.exe
+            v3-pilot/Shell-Setup-*-x64.exe.sha256
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: shell-v3-windows-evidence
+          path: v3-evidence/
+          retention-days: 7
+          if-no-files-found: warn

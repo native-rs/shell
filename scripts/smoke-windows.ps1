@@ -1,6 +1,7 @@
 ﻿param(
     [Parameter(Mandatory)][string]$Exe,
-    [Parameter(Mandatory)][string]$Output
+    [Parameter(Mandatory)][string]$Output,
+    [switch]$VerifyDocumentsFallback
 )
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -and !$env:SHELL_TEST_DISPOSABLE_VM) {
@@ -68,10 +69,10 @@ function Take-Window($window, [string]$name) {
         $bitmap.Save((Join-Path $Output "$name.png"),[Drawing.Imaging.ImageFormat]::Png)
     } finally { $graphics.Dispose(); $bitmap.Dispose() }
 }
-function Click-OwnedWindow($window,$proc) {
+function Click-OwnedWindow($window,$proc,[double]$nx=0.5,[double]$ny=0.5) {
     $b=$window.Rect
-    $x=[int](($b.Left+$b.Right)/2)
-    $y=[int](($b.Top+$b.Bottom)/2)
+    $x=[int]($b.Left+($b.Right-$b.Left)*$nx)
+    $y=[int]($b.Top+($b.Bottom-$b.Top)*$ny)
     $hit=[ShellProbe]::GetAncestor([ShellProbe]::WindowFromPoint((New-Object ShellProbe+Point $x,$y)),2)
     if ($hit -ne $window.Handle -or [ShellProbe]::Pid($hit) -ne $proc.Id) { throw 'Owned trigger is not clear to click.' }
     [void][ShellProbe]::SetCursorPos($x,$y)
@@ -82,6 +83,34 @@ function Assert-Explorer {
     if ([ShellProbe]::GetShellWindow() -ne $stock -or [ShellProbe]::Pid($stock) -ne $stockPid) {
         throw 'Stock Windows shell changed during the side-by-side test.'
     }
+}
+
+function Get-StockDocumentHandles($automation,[string]$documents,[string]$explorer) {
+    foreach ($entry in $automation.Windows()) {
+        try {
+            if ($entry.FullName -ine $explorer -or $entry.Document.Folder.Self.Path -ine $documents) { continue }
+            $h = [IntPtr][long]$entry.HWND
+            $pidForWindow = [ShellProbe]::Pid($h)
+            if ($h -ne [IntPtr]::Zero -and $pidForWindow -ne 0 -and
+                (Get-Process -Id $pidForWindow -ErrorAction Stop).Path -ieq $explorer) {
+                $h
+            }
+        } catch { continue }
+    }
+}
+
+$docsFallbackVerified = $false
+if ($VerifyDocumentsFallback) {
+    if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'native/Shell/settings.json')) {
+        throw 'Expected no prior Shell folder choice.'
+    }
+    $documents = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
+    if (!$documents -or !(Test-Path -LiteralPath $documents -PathType Container)) {
+        throw 'Stock Documents folder not available in the disposable profile.'
+    }
+    $explorer = (Get-Process -Id $stockPid).Path
+    $desktop = New-Object -ComObject Shell.Application
+    $beforeDocuments = @(Get-StockDocumentHandles $desktop $documents $explorer)
 }
 
 $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -102,6 +131,17 @@ try {
     $startTime=$clock.ElapsedMilliseconds
     Start-Sleep -Seconds 2
     Take-Window $start 'start'
+    if ($VerifyDocumentsFallback) {
+        # The installed app's own «Documents» button. Never click Explorer or
+        # bypass Shell by launching the expected target from the test script.
+        Click-OwnedWindow $start $proc 0.11 0.95
+        for ($i=0; $i -lt 100; $i++) {
+            $new = @(Get-StockDocumentHandles $desktop $documents $explorer | Where-Object { $_ -notin $beforeDocuments })
+            if ($new.Count -gt 0) { $docsFallbackVerified = $true; break }
+            Start-Sleep -Milliseconds 100
+        }
+        if (!$docsFallbackVerified) { throw 'Installed Shell did not open a new Documents view in stock Explorer.' }
+    }
     Assert-Explorer
     [pscustomobject]@{
         BinarySHA256=(Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
@@ -111,6 +151,7 @@ try {
         IdleCpuPercentOfOneCore=[math]::Round($idleOneCore,2)
         HostOS=[Environment]::OSVersion.VersionString
         ExplorerPid=$stockPid
+        DocumentsFallbackVerified=$docsFallbackVerified
     } | ConvertTo-Json | Set-Content (Join-Path $Output 'metrics.json')
 } finally {
     # Ask only this test process's windows to close. Never kill Explorer nor an

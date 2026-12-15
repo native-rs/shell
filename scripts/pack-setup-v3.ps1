@@ -1,0 +1,46 @@
+param(
+    [Parameter(Mandatory)][string]$NativeSetup,
+    [Parameter(Mandatory)][string]$Shell,
+    [Parameter(Mandatory)][string]$Output
+)
+$ErrorActionPreference = 'Stop'
+if (!$IsWindows) { throw 'Use the shared V3 Windows build for this pilot.' }
+$NativeSetup = (Resolve-Path -LiteralPath $NativeSetup).Path
+$Shell = (Resolve-Path -LiteralPath $Shell).Path
+$repo = Split-Path $PSScriptRoot
+$manifest = Join-Path $repo 'installer/setup-v3.json'
+$m = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+$properties = @('id','name','version','summary','exe','dir','arp','display','aumid')
+$declared = @($m.PSObject.Properties.Name | Sort-Object)
+if (($declared -join '|') -cne (($properties | Sort-Object) -join '|') -or
+    $m.id -cne 'native.shell' -or $m.exe -cne 'Shell.exe' -or $m.dir -cne 'native Shell' -or
+    $m.arp -cne 'native.Shell_is1' -or $m.aumid -cne 'native.Shell' -or $m.display -cne 'Shell') {
+    throw 'The Shell pilot must be a plain per-user package; no registration/route/startup hooks.'
+}
+$version = (& cargo metadata --manifest-path (Join-Path $repo 'Cargo.toml') --locked --format-version 1 --no-deps | ConvertFrom-Json).packages[0].version
+if ($LASTEXITCODE -ne 0 -or $m.version -cne $version -or $version -notmatch '^\d+\.\d+\.\d+$') {
+    throw 'Manifest version mismatch.'
+}
+if ([IO.Path]::GetFileName($Shell) -cne 'Shell.exe') { throw 'Wrong application binary.' }
+
+$folder = New-Item -ItemType Directory -Force $Output
+$stage = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('shell-v3-stage-' + [guid]::NewGuid()))
+try {
+    Copy-Item -LiteralPath $Shell -Destination (Join-Path $stage.FullName 'Shell.exe')
+    Copy-Item -LiteralPath (Join-Path $repo 'THIRD_PARTY_NOTICES.md') -Destination $stage.FullName
+    Copy-Item -LiteralPath (Join-Path $repo 'assets/gpui-apache.txt') -Destination $stage.FullName
+    Copy-Item -LiteralPath (Join-Path $repo 'vendor/native-ui/assets/fonts/OFL.txt') -Destination (Join-Path $stage.FullName 'Inter-OFL.txt')
+    Copy-Item -LiteralPath (Join-Path $repo 'vendor/native-ui/icons/LICENSE') -Destination (Join-Path $stage.FullName 'Fluent-Icons-MIT.txt')
+    $asset = Join-Path $folder.FullName "Shell-Setup-$version-x64.exe"
+    if (Test-Path -LiteralPath $asset) { throw 'Choose a clean output directory.' }
+    & $NativeSetup pack --manifest $manifest --payload $stage.FullName --out $asset --program $NativeSetup
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $asset -PathType Leaf)) {
+        throw 'Shared V3 packing failed.'
+    }
+    $name = [IO.Path]::GetFileName($asset)
+    $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -LiteralPath "$asset.sha256" -Encoding ASCII -Value "$hash  $name"
+    Write-Output $asset
+} finally {
+    Remove-Item -LiteralPath $stage.FullName -Recurse -Force
+}
