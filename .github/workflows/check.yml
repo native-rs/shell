@@ -31,6 +31,20 @@ jobs:
         shell: powershell
         run: ./scripts/smoke-windows.ps1 -Exe target/release/Shell.exe -Output evidence
         timeout-minutes: 2
+      - name: Hash the verified unsigned Windows test executable
+        shell: powershell
+        run: |
+          $exe = Get-Item -LiteralPath 'target/release/Shell.exe' -ErrorAction Stop
+          $sha = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath ($exe.FullName + '.sha256') -Value "$sha  Shell.exe" -Encoding ASCII -ErrorAction Stop
+      - uses: actions/upload-artifact@v5
+        with:
+          name: shell-windows-x64-unsigned-test
+          path: |
+            target/release/Shell.exe
+            target/release/Shell.exe.sha256
+          if-no-files-found: error
+          retention-days: 7
       - name: Verify the installed full Path capability without enabling routes
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         shell: powershell

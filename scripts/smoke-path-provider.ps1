@@ -28,13 +28,21 @@ function Get-WindowsRoutes {
             foreach ($key in $subkeys) {
                 $reg = $base.OpenSubKey($key)
                 try {
+                    # PowerShell 5.1 does not accept a bare if statement as
+                    # the value of a hashtable entry. Snapshot the same values.
+                    $command = $delegate = $threading = $null
+                    if ($null -ne $reg) {
+                        $command = $reg.GetValue('', $null, 'DoNotExpandEnvironmentNames')
+                        $delegate = $reg.GetValue('DelegateExecute', $null, 'DoNotExpandEnvironmentNames')
+                        $threading = $reg.GetValue('ThreadingModel', $null, 'DoNotExpandEnvironmentNames')
+                    }
                     [pscustomobject]@{
                         View = $view
                         Key = $key
                         Exists = ($null -ne $reg)
-                        Command = if ($reg) { $reg.GetValue('', $null, 'DoNotExpandEnvironmentNames') }
-                        Delegate = if ($reg) { $reg.GetValue('DelegateExecute', $null, 'DoNotExpandEnvironmentNames') }
-                        Threading = if ($reg) { $reg.GetValue('ThreadingModel', $null, 'DoNotExpandEnvironmentNames') }
+                        Command = $command
+                        Delegate = $delegate
+                        Threading = $threading
                     }
                 } finally { if ($reg) { $reg.Dispose() } }
             }
