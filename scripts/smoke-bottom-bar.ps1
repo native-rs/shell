@@ -1,11 +1,13 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [Parameter(Mandatory)][string]$Output
+    [Parameter(Mandatory)][string]$Output,
+    [switch]$Session
 )
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:GITHUB_REPOSITORY -cne 'native-rs/shell' -or $env:GITHUB_ACTIONS -cne 'true' -or
-    $env:GITHUB_REF -cne 'refs/heads/qa/bottom-bar-preview' -or
+    ($env:GITHUB_REF -cne 'refs/heads/qa/session-preview' -and
+     ($env:GITHUB_REF -cne 'refs/heads/qa/bottom-bar-preview' -or $Session)) -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or
     [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     throw 'Only the disposable hosted Windows bottom-bar preview branch may run this smoke.'
@@ -83,6 +85,24 @@ public static class TaskbarSmoke {
         const long flags=0x08000000|0x80; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
         return (GetWindowLongPtr(h,-20).ToInt64()&flags)==flags;
     }
+    public static bool Responsive(IntPtr h) {
+        UIntPtr result;
+        return IsWindowVisible(h) && SendMessageTimeoutW(h,0,UIntPtr.Zero,IntPtr.Zero,2,1000,out result)!=IntPtr.Zero;
+    }
+    public static IntPtr OpenPanel(uint pid, IntPtr bar) {
+        int count=0; IntPtr found=IntPtr.Zero;
+        Rect dock;
+        if(!GetWindowRect(bar,out dock) || Owner(bar)!=pid) return IntPtr.Zero;
+        EnumWindows((h,p)=> {
+            Rect r;
+            if(h!=bar && Owner(h)==pid && IsWindowVisible(h) && GetWindowRect(h,out r)
+              && r.Right-r.Left>=300 && r.Bottom-r.Top>=230 && r.Bottom<=dock.Top) {
+                ++count; found=h;
+            }
+            return true;
+        },IntPtr.Zero);
+        return count==1 ? found : IntPtr.Zero;
+    }
     static string ButtonText(IntPtr hwnd) {
         var memory=Marshal.AllocHGlobal(1024);
         try {
@@ -158,6 +178,7 @@ function Stock-Receipt {
     $work=if ($bar -ne [IntPtr]::Zero) { [TaskbarSmoke]::Work($bar) } else { $null }
     [ordered]@{
         stock_work_bounds=if ($work) { "$($work.Left),$($work.Top),$($work.Right),$($work.Bottom)" } else { $null }
+        taskbar_responsive=[TaskbarSmoke]::Responsive($bar)
         shell_hwnd=$shell.ToInt64(); shell_pid=[TaskbarSmoke]::Owner($shell)
         taskbar_hwnd=$bar.ToInt64(); taskbar_pid=[TaskbarSmoke]::Owner($bar)
         shell_image=if ($shell -ne [IntPtr]::Zero) { (Get-Process -Id ([TaskbarSmoke]::Owner($shell)) -ErrorAction SilentlyContinue).ProcessName } else { $null }
@@ -209,7 +230,7 @@ $otherFixture=$null
 $preview=$null
 $hwnd=[IntPtr]::Zero
 try {
-    if (!$proof.receipt_before.shell_hwnd -or !$proof.receipt_before.shell_pid -or
+    if (!$proof.receipt_before.taskbar_responsive -or !$proof.receipt_before.shell_hwnd -or !$proof.receipt_before.shell_pid -or
         !$proof.receipt_before.taskbar_hwnd -or !$proof.receipt_before.taskbar_pid -or
         $proof.receipt_before.shell_image -ine 'explorer' -or $proof.receipt_before.taskbar_image -ine 'explorer') {
         throw 'No real stock Shell and taskbar on this hosted interactive desktop'
@@ -228,7 +249,9 @@ try {
     $proof['fixture_pid']=[TaskbarSmoke]::Owner($fixtureHwnd)
     if ($proof.fixture_pid -ne $PID) { throw 'Synthetic fixture is not owned by the smoke process' }
 
-    $preview=Start-Process -FilePath $binary -ArgumentList '--running-windows-preview' -NoNewWindow -PassThru
+    $mode=if ($Session) {'--session-preview'} else {'--running-windows-preview'}
+    $proof['mode']=$mode
+    $preview=Start-Process -FilePath $binary -ArgumentList $mode -NoNewWindow -PassThru
     $hwnd=Wait-For 'one exact preview HWND of the launched process' {
         if ($preview.HasExited) { throw "Preview exited before opening ($($preview.ExitCode))" }
         [TaskbarSmoke]::Preview($preview.Id)
@@ -309,6 +332,35 @@ try {
         throw 'Preview disappeared rather than dropping the destroyed fixture'
     }
     $proof['invalid_hwnd_removed']=$true
+    if ($Session) {
+        $mark = 'Пуск · Shell'
+        if ([TaskbarSmoke]::OpenPanel($preview.Id, $hwnd) -ne [IntPtr]::Zero) {
+            throw 'Unexpected open panel before clicking the native mark.'
+        }
+        $opens = @()
+        for ($cycle=0; $cycle -lt 2; $cycle++) {
+            if (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,$mark)) { throw 'No clickable Start mark on the owned bar.' }
+            $panel = Wait-For 'a single Start panel above the same bar' { [TaskbarSmoke]::OpenPanel($preview.Id,$hwnd) }
+            if (![TaskbarSmoke]::Responsive($panel) -or [TaskbarSmoke]::Preview($preview.Id) -ne $hwnd) {
+                throw 'Start not responding or original taskbar disappeared'
+            }
+            $opens += $panel.ToInt64()
+            if (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,$mark)) { throw 'Cannot toggle Start closed.' }
+            $null=Wait-For 'Start closed without terminating the host' { ![TaskbarSmoke]::IsWindow($panel) }
+            if ($preview.HasExited -or [TaskbarSmoke]::Preview($preview.Id) -ne $hwnd -or ![TaskbarSmoke]::Responsive($hwnd)) {
+                throw 'Closing Start terminated or replaced the host'
+            }
+        }
+        $proof['same_pid_start_open_twice']=$opens
+        $null=Wait-For 'other task still listed after Start closed twice' { Find-Task $otherFixture.Text }
+        $duplicate=Start-Process -FilePath $binary -ArgumentList $mode -NoNewWindow -PassThru
+        try {
+            if (!$duplicate.WaitForExit(6000) -or $duplicate.ExitCode -ne 2 -or [TaskbarSmoke]::Preview($preview.Id) -ne $hwnd) {
+                throw 'A duplicate preview did not decline the occupied session'
+            }
+            $proof['duplicate_exit_code']=$duplicate.ExitCode
+        } finally { $duplicate.Dispose() }
+    }
     $proof.receipt_after=Stock-Receipt
     foreach($key in $proof.receipt_before.Keys) {
         if ($proof.receipt_after[$key] -ne $proof.receipt_before[$key]) { throw "Stock Windows changed: $key" }
@@ -316,6 +368,8 @@ try {
     if (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,'Закрыть панель')) { throw 'Could not click the real owned close control.' }
     $proof['preview_exited_on_close']=$preview.WaitForExit(6000)
     if (!$proof.preview_exited_on_close) { throw 'Close button did not exit the preview.' }
+    $proof['exit_code']=$preview.ExitCode
+    if ($proof.exit_code -ne 0) { throw 'Unexpected exit code after a requested close' }
     $proof.status='preview-observed'
 } catch {
     $proof.status='unverified'

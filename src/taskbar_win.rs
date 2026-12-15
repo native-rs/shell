@@ -464,9 +464,11 @@ impl Paint {
 }
 
 struct Preview {
+    workspace_lost: bool,
     model: Model,
     page: usize,
     controls: [HWND; 3],
+    start: Option<(HWND, async_channel::Sender<()>)>,
     tiles: Vec<Tile>,
     layout: Layout,
     paint: Paint,
@@ -552,9 +554,16 @@ impl Preview {
 
     fn repaint(&mut self, hwnd: HWND) {
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(48);
-        let Some(layout) = primary_work()
-            .and_then(|work| Layout::new(work, dpi, self.model.tasks.len(), self.page))
-        else {
+        let Some(layout) = primary_work().and_then(|work| {
+            Layout::with_mark(
+                work,
+                dpi,
+                self.model.tasks.len(),
+                self.page,
+                self.start.is_some(),
+            )
+        }) else {
+            self.workspace_lost = true;
             // If Windows removes the work area or makes it too small, close this
             // optional surface instead of covering controls outside the new area.
             unsafe { DestroyWindow(hwnd) };
@@ -624,6 +633,10 @@ impl Preview {
             }
             unsafe { InvalidateRect(tile.button, null(), 0) };
         }
+        if let Some((button, _)) = &self.start {
+            position(*button, layout.mark());
+            unsafe { InvalidateRect(*button, null(), 0) };
+        }
         for (index, control) in self.controls.into_iter().enumerate() {
             position(control, layout.control(index));
             unsafe {
@@ -660,7 +673,7 @@ impl Preview {
         fill(dc, &r, self.paint.frame, false);
         fill(dc, &r, self.paint.edge, true);
         if self.tiles.is_empty() {
-            r.left += self.layout.px(12);
+            r.left += self.layout.mark_width + self.layout.px(12);
             r.right -= self.layout.px(36);
             self.draw_text(dc, &mut r, "Нет открытых окон", self.paint.dim, DT_LEFT);
         }
@@ -708,6 +721,42 @@ impl Preview {
             },
             false,
         );
+        if self
+            .start
+            .as_ref()
+            .is_some_and(|(button, _)| *button == item.hwndItem)
+        {
+            // Same two strokes and dot as assets/native-mark.svg. No backing tile.
+            let d = self.layout.px(24);
+            let x = (r.left + r.right - d) / 2;
+            let y = (r.top + r.bottom - d) / 2;
+            let units = |tenths: i32| (tenths * d + 120) / 240;
+            for (l, t, rr, b, diameter) in [
+                (30, 52, 160, 108, 56),
+                (80, 132, 210, 188, 56),
+                (22, 138, 66, 182, 44),
+            ] {
+                unsafe {
+                    let region = CreateRoundRectRgn(
+                        x + units(l),
+                        y + units(t),
+                        x + units(rr) + 1,
+                        y + units(b) + 1,
+                        units(diameter),
+                        units(diameter),
+                    );
+                    if !region.is_null() {
+                        let brush = CreateSolidBrush(self.paint.ink);
+                        if !brush.is_null() {
+                            FillRgn(dc, region, brush);
+                            DeleteObject(brush);
+                        }
+                        DeleteObject(region);
+                    }
+                }
+            }
+            return true;
+        }
         if let Some(index) = self
             .controls
             .iter()
@@ -857,6 +906,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         // Keep the real foreground app active when clicking a task button.
         return MA_NOACTIVATE as LRESULT;
     }
+    if msg == WM_NCDESTROY {
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
     if msg == WM_DESTROY {
         unsafe {
             KillTimer(hwnd, RESCAN_TIMER);
@@ -902,7 +955,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if msg == WM_COMMAND && (wp >> 16) as u16 == BN_CLICKED as u16 {
                 let command = lp as HWND;
                 if !command.is_null() {
-                    if command == state.controls[2] {
+                    if let Some((button, tx)) = &state.start
+                        && command == *button
+                    {
+                        // Never re-enter GPUI while inside the native window callback.
+                        let _ = tx.try_send(());
+                    } else if command == state.controls[2] {
                         unsafe { DestroyWindow(hwnd) };
                     } else if command == state.controls[1] {
                         state.page = (state.page + 1).min(state.layout.pages - 1);
@@ -933,6 +991,50 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 pub fn show_preview() -> io::Result<()> {
     // Opt-in process only; never change the normal GPUI launcher's DPI setup.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let _bar = open_bar(None)?;
+    let mut message = MSG::default();
+    loop {
+        match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
+            -1 => return Err(io::Error::last_os_error()),
+            0 => return Ok(()),
+            _ => unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            },
+        }
+    }
+}
+
+// One owner on the GPUI thread. The heap address in GWLP_USERDATA stays stable
+// as this value moves, and is disconnected before dropping the model or HWND.
+pub(crate) struct Bar {
+    hwnd: HWND,
+    model: Box<RefCell<Preview>>,
+    hooks: Option<Hooks>,
+}
+
+impl Bar {
+    pub(crate) fn workspace_lost(&self) -> bool {
+        self.model.borrow().workspace_lost
+    }
+}
+
+impl Drop for Bar {
+    fn drop(&mut self) {
+        drop(self.hooks.take());
+        PENDING.with(|slot| *slot.borrow_mut() = Pending::default());
+        unsafe {
+            if GetWindowLongPtrW(self.hwnd, GWLP_USERDATA)
+                == self.model.as_ref() as *const _ as isize
+            {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+pub(crate) fn open_bar(start: Option<async_channel::Sender<()>>) -> io::Result<Bar> {
     let class = w!("NativeShellRunningWindowsPreview01");
     let instance = unsafe { GetModuleHandleW(null()) };
     let registered = WNDCLASSW {
@@ -946,8 +1048,12 @@ pub fn show_preview() -> io::Result<()> {
     }
     let work = primary_work().ok_or_else(io::Error::last_os_error)?;
     let dpi = unsafe { GetDpiForSystem() }.max(48);
-    let initial = Layout::new(work, dpi, 0, 0)
-        .ok_or_else(|| io::Error::other("Рабочая область слишком мала для панели окон"))?;
+    let initial = if start.is_some() {
+        Layout::with_mark(work, dpi, 0, 0, true)
+    } else {
+        Layout::new(work, dpi, 0, 0)
+    }
+    .ok_or_else(|| io::Error::other("Рабочая область слишком мала для панели окон"))?;
     let [x, y, width, height] = initial.rect;
     let hwnd = unsafe {
         CreateWindowExW(
@@ -968,7 +1074,8 @@ pub fn show_preview() -> io::Result<()> {
     if hwnd.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let model = RefCell::new(Preview {
+    let model = Box::new(RefCell::new(Preview {
+        workspace_lost: false,
         model: Model::default(),
         page: 0,
         tiles: Vec::new(),
@@ -976,12 +1083,13 @@ pub fn show_preview() -> io::Result<()> {
         paint: Paint::read(),
         font: null_mut(),
         notice: None,
+        start: start.map(|tx| (child(hwnd, "Пуск · Shell", initial.mark()), tx)),
         controls: [
             child(hwnd, "Предыдущая страница", initial.control(0)),
             child(hwnd, "Следующая страница", initial.control(1)),
             child(hwnd, "Закрыть панель", initial.control(2)),
         ],
-    });
+    }));
     let edge = initial.px(16);
     let region = unsafe { CreateRoundRectRgn(0, 0, width + 1, height + 1, edge, edge) };
     if !region.is_null() && unsafe { SetWindowRgn(hwnd, region, 0) } == 0 {
@@ -992,43 +1100,36 @@ pub fn show_preview() -> io::Result<()> {
         .controls
         .iter()
         .any(|handle| handle.is_null())
+        || model
+            .borrow()
+            .start
+            .as_ref()
+            .is_some_and(|(h, _)| h.is_null())
     {
         unsafe { DestroyWindow(hwnd) };
         return Err(io::Error::other("Не удалось создать кнопки списка окон"));
     }
-    // The RefCell remains at this address until all window messages and hooks end.
-    unsafe {
-        SetWindowLongPtrW(
-            hwnd,
-            GWLP_USERDATA,
-            (&model as *const RefCell<Preview>) as isize,
-        )
+    let mut bar = Bar {
+        hwnd,
+        model,
+        hooks: None,
     };
-    PENDING.with(|slot| slot.borrow_mut().host = hwnd);
-    let result = (|| {
-        let _hooks = Hooks::new(true)?;
-        model.borrow_mut().refresh(hwnd);
-        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-        let mut message = MSG::default();
-        loop {
-            match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
-                -1 => return Err(io::Error::last_os_error()),
-                0 => return Ok(()),
-                _ => unsafe {
-                    TranslateMessage(&message);
-                    DispatchMessageW(&message);
-                },
-            }
-        }
-    })();
-    PENDING.with(|slot| *slot.borrow_mut() = Pending::default());
+    let ptr = bar.model.as_ref() as *const RefCell<Preview> as isize;
     unsafe {
-        if IsWindow(hwnd) != 0 {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr {
             DestroyWindow(hwnd);
+            return Err(io::Error::other("Не удалось привязать состояние панели"));
         }
     }
-    result
+    PENDING.with(|slot| slot.borrow_mut().host = hwnd);
+    bar.hooks = Some(Hooks::new(true)?);
+    bar.model.borrow_mut().refresh(hwnd);
+    if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != ptr {
+        return Err(io::Error::other("Панель закрылась при запуске"));
+    }
+    unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    Ok(bar)
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ serde_json = "1"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
+async-channel = "2.5"
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 native-ui = { path = "vendor/native-ui", features = ["gpui"] }

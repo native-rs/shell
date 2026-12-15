@@ -18,7 +18,7 @@ mod taskbar_win;
 mod ui;
 
 #[cfg(windows)]
-fn main() {
+fn main() -> std::process::ExitCode {
     // One manually started Shell per Windows session. This doesn't register the app,
     // start it at sign-in, or set a Windows shell role.
     use std::{
@@ -33,24 +33,36 @@ fn main() {
         .encode_utf16()
         .chain([0])
         .collect();
+    let mode = std::env::args_os().nth(1);
+    let session = mode.as_ref().is_some_and(|arg| arg == "--session-preview");
     let raw = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     if raw.is_null() {
-        return;
+        return std::process::ExitCode::FAILURE;
     }
     let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let _instance = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-    if !already {
-        if std::env::args_os()
-            .nth(1)
-            .is_some_and(|arg| arg == "--running-windows-preview")
-        {
-            if let Err(error) = taskbar_win::show_preview() {
-                eprintln!("Не удалось открыть список окон: {error}");
-            }
+    if already {
+        return if session {
+            std::process::ExitCode::from(2)
         } else {
-            ui::run();
-        }
+            std::process::ExitCode::SUCCESS
+        };
     }
+    if session {
+        return ui::run_session();
+    }
+    if mode
+        .as_ref()
+        .is_some_and(|arg| arg == "--running-windows-preview")
+    {
+        if let Err(error) = taskbar_win::show_preview() {
+            eprintln!("Не удалось открыть список окон: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    } else {
+        ui::run();
+    }
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(not(windows))]
