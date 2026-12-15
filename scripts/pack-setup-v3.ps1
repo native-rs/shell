@@ -33,9 +33,25 @@ try {
     Copy-Item -LiteralPath (Join-Path $repo 'vendor/native-ui/icons/LICENSE') -Destination (Join-Path $stage.FullName 'Fluent-Icons-MIT.txt')
     $asset = Join-Path $folder.FullName "Shell-Setup-$version-x64.exe"
     if (Test-Path -LiteralPath $asset) { throw 'Choose a clean output directory.' }
-    & $NativeSetup pack --manifest $manifest --payload $stage.FullName --out $asset --program $NativeSetup
-    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $asset -PathType Leaf)) {
-        throw 'Shared V3 packing failed.'
+    # native-setup is a GUI-subsystem PE on Windows. Do not rely on the
+    # PowerShell caller to wait for it: the finally block owns its input files.
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $NativeSetup
+    $start.WorkingDirectory = $folder.FullName
+    $start.UseShellExecute = $false
+    foreach ($arg in @('pack','--manifest',$manifest,'--payload',$stage.FullName,'--out',$asset,'--program',$NativeSetup)) {
+        $start.ArgumentList.Add($arg)
+    }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $process.WaitForExit()
+        $exitCode = $process.ExitCode
+    } finally {
+        $process.Dispose()
+    }
+    if ($exitCode -ne 0 -or !(Test-Path -LiteralPath $asset -PathType Leaf) -or
+        (Get-Item -LiteralPath $asset).Length -eq 0) {
+        throw "Shared V3 packing failed (exit $exitCode; expected $asset)."
     }
     $name = [IO.Path]::GetFileName($asset)
     $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
