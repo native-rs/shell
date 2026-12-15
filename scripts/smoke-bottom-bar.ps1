@@ -431,9 +431,13 @@ try {
     if (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,'Закрыть панель')) { throw 'Could not click the real owned close control.' }
     $proof['preview_exited_on_close']=$preview.WaitForExit(6000)
     if (!$proof.preview_exited_on_close) { throw 'Close button did not exit the preview.' }
-    $proof['exit_code']=$preview.ExitCode
-    if ($proof.exit_code -ne 0) { throw 'Unexpected exit code after a requested close' }
-    if ($supervised) {
+    if (!$supervised) {
+        $proof['exit_code']=$preview.ExitCode
+        if ($proof.exit_code -ne 0) { throw 'Unexpected exit code after a requested close' }
+    } else {
+        # ShellGuard owns that child handle. Our CIM-derived Process can prove
+        # termination but cannot retrieve its exit code after the handle closes.
+        # The guard reports requested_exit only after observing Q and status 0.
         if (!$monitor.WaitForExit(6000) -or $monitor.ExitCode -ne 0) {
             throw 'The real close button did not complete ShellGuard protocol.'
         }
@@ -443,7 +447,10 @@ try {
             $record.attempts -ne 1 -or @($record.failures).Count -ne 0 -or (Test-Path -LiteralPath $fallbackLog)) {
             throw 'Requested exit must use one native attempt with no fallback; see journal.'
         }
+        $proof['guard_exit_code']=$monitor.ExitCode
+        $proof['native_success_confirmed_by_guard']=$true
         $proof['watchdog_requested_exit_single_attempt']=$true
+        Write-Host "Verified owned UI PID $($proof.preview_pid) beyond watchdog deadline for $($proof.same_child_beyond_watchdog_deadline_ms) ms, then Q and exit 0; one attempt, no fallback fixture."
         $proof['fallback_fixture_not_launched']=$true
     }
     $proof.status='preview-observed'
