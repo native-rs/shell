@@ -31,6 +31,17 @@ jobs:
         shell: powershell
         run: ./scripts/smoke-windows.ps1 -Exe target/release/Shell.exe -Output evidence
         timeout-minutes: 2
+      - name: Observe real Start Menu and AppsFolder icons
+        shell: powershell
+        run: |
+          $report = @(& cargo test --locked apps_folder::tests::installed_apps_fixture -- --exact --ignored --nocapture)
+          $code = $LASTEXITCODE
+          $report | Write-Host
+          if ($code -ne 0 -or ($report -join [Environment]::NewLine) -notmatch '(?m)^test result: ok\. 1 passed; 0 failed;') {
+            throw 'Expected a successful installed app catalog probe.'
+          }
+          $report | Set-Content -LiteralPath 'evidence/apps-folder.txt' -Encoding UTF8
+        timeout-minutes: 2
       - name: Hash the verified unsigned Windows test executable
         shell: powershell
         run: |

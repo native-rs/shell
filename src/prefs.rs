@@ -6,7 +6,7 @@ use std::{
 };
 
 const LIMIT: u64 = 128 * 1024;
-const MAX_PINS: usize = 6;
+pub const MAX_PINS: usize = 12;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
