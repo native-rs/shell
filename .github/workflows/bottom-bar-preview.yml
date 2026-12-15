@@ -1,0 +1,72 @@
+name: Shell side-by-side bottom bar QA
+on:
+  push:
+    branches: [qa/bottom-bar-preview]
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/bottom-bar-preview'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Require only bottom-bar presentation, never a new Shell policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=32077c65d4740d5f949ec5dced98f9826be7e80a
+          git merge-base --is-ancestor "$base" HEAD
+          expected=$'.github/workflows/bottom-bar-preview.yml\nCargo.toml\ndocs/running-windows-preview.md\nscripts/smoke-bottom-bar.ps1\nsrc/main.rs\nsrc/taskbar_layout.rs\nsrc/taskbar_win.rs'
+          [[ "$(git diff --name-only "$base" HEAD)" == "$expected" ]]
+          [[ "$(git rev-parse HEAD:src/taskbar_model.rs)" == aca5909dfd7800f20a6f5efed7f7e8cf9b2218c8 ]]
+          git diff --exit-code HEAD -- Cargo.toml Cargo.lock src scripts
+      - name: Build actual standalone preview and run portable source checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Refusing a non-hosted desktop' }
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+          if ($LASTEXITCODE) { throw 'Could not pin Rust' }
+          cargo +1.100.1 fmt --all -- --check
+          if ($LASTEXITCODE) { throw 'Format check failed' }
+          cargo +1.100.1 clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE) { throw 'Clippy check failed' }
+          cargo +1.100.1 test --locked
+          if ($LASTEXITCODE) { throw 'Portable checks failed' }
+          cargo +1.100.1 build --locked --bin Shell
+          if ($LASTEXITCODE) { throw 'Shell debug build failed' }
+      - name: Retain the proven real WinEvent and stale-ticket owned-window gate
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/shell-bottom-bar-evidence"
+          $log = Join-Path $evidence.FullName 'owned-win32-fixture.txt'
+          cargo +1.100.1 test --locked taskbar_win::tests::real_fixture_windows -- --exact --ignored --nocapture --test-threads=1 2>&1 |
+            Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0 -or
+              !(Select-String -LiteralPath $log -Pattern '^test taskbar_win::tests::real_fixture_windows .*' -Quiet) -or
+              !(Select-String -LiteralPath $log -Pattern '^test result: ok\. 1 passed;' -Quiet)) {
+            throw 'The exact ignored live fixture did not run and pass'
+          }
+      - name: Use real mouse clicks on the owned task and close controls
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/smoke-bottom-bar.ps1 -Exe target/debug/Shell.exe -Output "$env:RUNNER_TEMP/shell-bottom-bar-evidence"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shell-bottom-bar-qa-evidence
+          path: ${{ runner.temp }}/shell-bottom-bar-evidence
+          if-no-files-found: warn

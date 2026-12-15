@@ -1,0 +1,331 @@
+param(
+    [Parameter(Mandatory)][string]$Exe,
+    [Parameter(Mandatory)][string]$Output
+)
+$ErrorActionPreference = 'Stop'
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:GITHUB_REPOSITORY -cne 'native-rs/shell' -or $env:GITHUB_ACTIONS -cne 'true' -or
+    $env:GITHUB_REF -cne 'refs/heads/qa/bottom-bar-preview' -or
+    $env:GITHUB_EVENT_NAME -cne 'push' -or
+    [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+    throw 'Only the disposable hosted Windows bottom-bar preview branch may run this smoke.'
+}
+$binary = (Resolve-Path -LiteralPath $Exe).Path
+$out = (New-Item -ItemType Directory -Force -Path $Output).FullName
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class TaskbarSmoke {
+    const string PreviewClass = "NativeShellRunningWindowsPreview01";
+    delegate bool Callback(IntPtr window, IntPtr param);
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback, IntPtr param);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, Callback callback, IntPtr param);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder data, int length);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string className, string title);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint message, UIntPtr w, IntPtr l, uint flags, uint ms, out UIntPtr result);
+    [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out Rect bounds);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [StructLayout(LayoutKind.Sequential)] struct Point { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct MonitorInfo { public uint Size; public Rect Full, Work; public uint Flags; }
+    [StructLayout(LayoutKind.Sequential)] struct Mouse { public int X, Y; public uint Data, Flags, Time; public UIntPtr Extra; }
+    [StructLayout(LayoutKind.Sequential)] struct Input { public uint Type; public Mouse Event; }
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool GetMonitorInfo(IntPtr display, ref MonitorInfo info);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point pos);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern uint SendInput(uint count, Input[] input, int size);
+
+    static Point SeenCursor;
+    static bool SavedCursor;
+    public static void RestoreCursor() {
+        if (SavedCursor) SetCursorPos(SeenCursor.X,SeenCursor.Y);
+        SavedCursor=false;
+    }
+    public static Rect Work(IntPtr hwnd) {
+        var info = new MonitorInfo(); info.Size = (uint)Marshal.SizeOf(typeof(MonitorInfo));
+        if (!GetMonitorInfo(MonitorFromWindow(hwnd, 2),ref info)) throw new InvalidOperationException("No real monitor work boundary");
+        return info.Work;
+    }
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint message, UIntPtr w, IntPtr l);
+
+    public static uint Owner(IntPtr hwnd) { uint pid; GetWindowThreadProcessId(hwnd,out pid); return pid; }
+    public static IntPtr StockTaskbar() { return FindWindow("Shell_TrayWnd",null); }
+    static string Class(IntPtr hwnd) { var s=new StringBuilder(128); GetClassName(hwnd,s,s.Capacity); return s.ToString(); }
+
+    public static IntPtr Preview(uint process) {
+        IntPtr found=IntPtr.Zero;
+        int count=0;
+        EnumWindows((h,p)=> {
+            if(Owner(h)==process && IsWindowVisible(h) && Class(h)==PreviewClass) { ++count; found=h; }
+            return true;
+        },IntPtr.Zero);
+        return count==1 ? found : IntPtr.Zero;
+    }
+    public static bool NoActivateTool(IntPtr h) {
+        const long flags=0x08000000|0x80; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+        return (GetWindowLongPtr(h,-20).ToInt64()&flags)==flags;
+    }
+    static string ButtonText(IntPtr hwnd) {
+        var memory=Marshal.AllocHGlobal(1024);
+        try {
+            UIntPtr length;
+            if(SendMessageTimeoutW(hwnd,0x000D,(UIntPtr)512,memory,2,500,out length)==IntPtr.Zero ||
+                length.ToUInt64()>511) return null;
+            return Marshal.PtrToStringUni(memory,(int)length.ToUInt64());
+        } finally { Marshal.FreeHGlobal(memory); }
+    }
+    public static IntPtr Button(IntPtr parent, uint process, string tag) {
+        IntPtr found=IntPtr.Zero; int count=0;
+        // Never inspect or click any control outside the exact test process.
+        if(Owner(parent)!=process || Class(parent)!=PreviewClass) return found;
+        EnumChildWindows(parent,(h,p)=>{
+            if(Owner(h)==process && IsWindowVisible(h) && Class(h).Equals("Button",StringComparison.OrdinalIgnoreCase)) {
+                string text=ButtonText(h);
+                if(text!=null && text.EndsWith(tag,StringComparison.Ordinal)) { ++count; found=h; }
+            }
+            return true;
+        },IntPtr.Zero);
+        return count==1 ? found : IntPtr.Zero;
+    }
+    public static string Caption(IntPtr parent,uint process,string tag) {
+        IntPtr h=Button(parent,process,tag);
+        return h==IntPtr.Zero ? null : ButtonText(h);
+    }
+    public static bool ClickButton(IntPtr parent,uint process,string tag) {
+        if (Owner(parent)!=process || Class(parent)!=PreviewClass) return false;
+        IntPtr h=Button(parent,process,tag);
+        Rect bounds;
+        if (h==IntPtr.Zero || !IsWindowEnabled(h) || !GetWindowRect(h,out bounds)) return false;
+        if (!SavedCursor) SavedCursor=GetCursorPos(out SeenCursor);
+        var point=new Point { X=(bounds.Left+bounds.Right)/2, Y=(bounds.Top+bounds.Bottom)/2 };
+        if (!SetCursorPos(point.X,point.Y) || WindowFromPoint(point)!=h || Button(parent,process,tag)!=h) return false;
+        var input=new Input[2];
+        input[0].Event.Flags=0x0002; // real mouse down and up, only on the owned synthetic surface
+        input[1].Event.Flags=0x0004;
+        return SendInput(2,input,Marshal.SizeOf(typeof(Input)))==2;
+    }
+    public static bool CloseOwned(IntPtr hwnd,uint process) {
+        return Owner(hwnd)==process && Class(hwnd)==PreviewClass && PostMessage(hwnd,0x0010,UIntPtr.Zero,IntPtr.Zero);
+    }
+}
+'@
+[void][TaskbarSmoke]::SetProcessDPIAware()
+function Wait-For([string]$What,[scriptblock]$Test,[int]$Seconds=12) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        [Windows.Forms.Application]::DoEvents()
+        $result = & $Test
+        if ($result -is [IntPtr]) {
+            if ($result -ne [IntPtr]::Zero) { return $result }
+        } elseif ($result) { return $result }
+        Start-Sleep -Milliseconds 40
+    } while ($clock.Elapsed.TotalSeconds -lt $Seconds)
+    throw "Timeout: $What"
+}
+function Stock-Receipt {
+    $shell = [TaskbarSmoke]::GetShellWindow()
+    $bar = [TaskbarSmoke]::StockTaskbar()
+    $work=if ($bar -ne [IntPtr]::Zero) { [TaskbarSmoke]::Work($bar) } else { $null }
+    [ordered]@{
+        stock_work_bounds=if ($work) { "$($work.Left),$($work.Top),$($work.Right),$($work.Bottom)" } else { $null }
+        shell_hwnd=$shell.ToInt64(); shell_pid=[TaskbarSmoke]::Owner($shell)
+        taskbar_hwnd=$bar.ToInt64(); taskbar_pid=[TaskbarSmoke]::Owner($bar)
+        shell_image=if ($shell -ne [IntPtr]::Zero) { (Get-Process -Id ([TaskbarSmoke]::Owner($shell)) -ErrorAction SilentlyContinue).ProcessName } else { $null }
+        taskbar_image=if ($bar -ne [IntPtr]::Zero) { (Get-Process -Id ([TaskbarSmoke]::Owner($bar)) -ErrorAction SilentlyContinue).ProcessName } else { $null }
+    }
+}
+function Page([string]$Label) {
+    $button=[TaskbarSmoke]::Button($hwnd,$preview.Id,$Label)
+    if ($button -eq [IntPtr]::Zero -or ![TaskbarSmoke]::IsWindowEnabled($button)) { return $false }
+    if (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,$Label)) { throw "Cannot click enabled owned paging control: $Label" }
+    Start-Sleep -Milliseconds 100
+    return $true
+}
+function Find-Task([string]$Title) {
+    # Never use the real Windows taskbar to locate a test button.
+    for ($i=0; $i -lt 128; ++$i) {
+        if (!(Page 'Предыдущая страница')) { break }
+    }
+    for ($i=0; $i -lt 128; ++$i) {
+        if ([TaskbarSmoke]::Button($hwnd,$preview.Id,$Title) -ne [IntPtr]::Zero) { return $true }
+        if (!(Page 'Следующая страница')) { return $false }
+    }
+    throw 'Task pages did not terminate.'
+}
+function Capture-Preview([IntPtr]$H,[string]$Image='shell-bottom-bar') {
+    $rect=[TaskbarSmoke+Rect]::new()
+    if (![TaskbarSmoke]::GetWindowRect($H,[ref]$rect)) { throw 'Preview rectangle unavailable' }
+    $width=$rect.Right-$rect.Left; $height=$rect.Bottom-$rect.Top
+    if ($width -lt 100 -or $height -lt 20 -or $width -gt 2000 -or $height -gt 400) {
+        throw 'Unexpected preview capture bounds'
+    }
+    $bitmap=[Drawing.Bitmap]::new($width,$height)
+    $graphics=[Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $graphics.CopyFromScreen($rect.Left,$rect.Top,0,0,$bitmap.Size)
+        $bitmap.Save((Join-Path $out "$Image.png"),[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $graphics.Dispose(); $bitmap.Dispose() }
+    [ordered]@{ x=$rect.Left; y=$rect.Top; width=$width; height=$height }
+}
+$proof=[ordered]@{
+    executable_sha256=(Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+    os=[Environment]::OSVersion.Version.ToString()
+    started_utc=[DateTime]::UtcNow.ToString('o')
+    receipt_before=(Stock-Receipt)
+    status='unverified'
+}
+$fixture=$null
+$otherFixture=$null
+$preview=$null
+$hwnd=[IntPtr]::Zero
+try {
+    if (!$proof.receipt_before.shell_hwnd -or !$proof.receipt_before.shell_pid -or
+        !$proof.receipt_before.taskbar_hwnd -or !$proof.receipt_before.taskbar_pid -or
+        $proof.receipt_before.shell_image -ine 'explorer' -or $proof.receipt_before.taskbar_image -ine 'explorer') {
+        throw 'No real stock Shell and taskbar on this hosted interactive desktop'
+    }
+    $fixture=[Windows.Forms.Form]::new()
+    $tag=[Guid]::NewGuid().ToString('N').Substring(0,8)
+    $title="Редактор $tag"
+    $fixture.Text=$title
+    $fixture.StartPosition=[Windows.Forms.FormStartPosition]::CenterScreen
+    $fixture.Size=[Drawing.Size]::new(340,160)
+    $fixture.Show()
+    $fixture.Activate()
+    $fixtureHwnd=$fixture.Handle
+    $null=Wait-For 'its own fixture becomes the actual foreground window' { [TaskbarSmoke]::GetForegroundWindow() -eq $fixtureHwnd }
+    $proof['fixture_hwnd']=$fixtureHwnd.ToInt64()
+    $proof['fixture_pid']=[TaskbarSmoke]::Owner($fixtureHwnd)
+    if ($proof.fixture_pid -ne $PID) { throw 'Synthetic fixture is not owned by the smoke process' }
+
+    $preview=Start-Process -FilePath $binary -ArgumentList '--running-windows-preview' -NoNewWindow -PassThru
+    $hwnd=Wait-For 'one exact preview HWND of the launched process' {
+        if ($preview.HasExited) { throw "Preview exited before opening ($($preview.ExitCode))" }
+        [TaskbarSmoke]::Preview($preview.Id)
+    }
+    $proof['preview_hwnd']=$hwnd.ToInt64()
+    $proof['preview_pid']=$preview.Id
+    $proof['no_activate_tool']=[TaskbarSmoke]::NoActivateTool($hwnd)
+    $proof['fixture_still_foreground']=([TaskbarSmoke]::GetForegroundWindow() -eq $fixtureHwnd)
+    if (!$proof.no_activate_tool -or !$proof.fixture_still_foreground) {
+        throw 'Preview is not a non-activating tool beside the stock desktop'
+    }
+    $null=Wait-For 'exactly one task button for its own synthetic fixture' { Find-Task $title }
+    $proof['window_list_proved']=$true
+    $proof['preview_rect']=Capture-Preview $hwnd
+    $otherFixture=[Windows.Forms.Form]::new()
+    $otherFixture.Text="Таблица $tag"
+    $otherFixture.StartPosition=[Windows.Forms.FormStartPosition]::CenterScreen
+    $otherFixture.Size=[Drawing.Size]::new(340,160)
+
+    $dpi=[int][TaskbarSmoke]::GetDpiForWindow($hwnd)
+    $work=[TaskbarSmoke]::Work($hwnd)
+    $rect=$proof.preview_rect
+    $proof['dpi']=$dpi
+    $proof['work']=[ordered]@{left=$work.Left; top=$work.Top; right=$work.Right; bottom=$work.Bottom}
+    if ($dpi -lt 48 -or [Math]::Abs($rect.height - 42*$dpi/96.0) -gt 1 -or
+        [Math]::Abs($rect.y+$rect.height+8*$dpi/96.0-$work.Bottom) -gt 1 -or
+        [Math]::Abs($rect.x*2+$rect.width-$work.Left-$work.Right) -gt 1 -or
+        $rect.x -lt $work.Left -or $rect.x+$rect.width -gt $work.Right) {
+        throw 'Not a centered single row completely above the untouched Windows work-area boundary.'
+    }
+    if (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,$title)) { throw 'Could not click the owned task button.' }
+    $null=Wait-For 'actual active fixture becomes minimized from a button click' { [TaskbarSmoke]::IsIconic($fixtureHwnd) }
+    $proof['real_click_minimized']=$true
+    $null=Wait-For 'owned minimized task button still exists' { Find-Task $title }
+    if (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,$title)) { throw 'Could not click the owned minimized task.' }
+    $null=Wait-For 'actual fixture restores from a button click' { ![TaskbarSmoke]::IsIconic($fixtureHwnd) }
+    $proof['real_click_restored']=$true
+    # Foreground approval is OS policy. Never simulate focus workarounds in the product.
+    $proof['windows_granted_foreground_on_restore']=([TaskbarSmoke]::GetForegroundWindow() -eq $fixtureHwnd)
+    if ([TaskbarSmoke]::GetForegroundWindow() -eq $hwnd) { throw 'The preview captured foreground focus.' }
+
+    $otherFixture.Show()
+    $otherFixture.Activate()
+    $otherHwnd=$otherFixture.Handle
+    if ([TaskbarSmoke]::Owner($otherHwnd) -ne $PID) { throw 'Second synthetic fixture has the wrong owner.' }
+    $null=Wait-For 'second synthetic fixture is the actual foreground' { [TaskbarSmoke]::GetForegroundWindow() -eq $otherHwnd }
+    $null=Wait-For 'second synthetic task gets its real button' { Find-Task $otherFixture.Text }
+    $proof['second_task_preview_rect']=Capture-Preview $hwnd 'shell-bottom-bar-two-tasks'
+    $null=Wait-For 'first inactive task still identified' { Find-Task $title }
+    if (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,$title)) { throw 'Could not click the inactive owned task.' }
+    $reply=Wait-For 'Windows either activates the inactive task or the preview exposes real policy denial' {
+        if ([TaskbarSmoke]::GetForegroundWindow() -eq $fixtureHwnd) { return 'activated' }
+        $caption=[TaskbarSmoke]::Caption($hwnd,$preview.Id,$title)
+        if ($caption -and $caption.StartsWith('Windows не разрешила вывести окно на передний план',[StringComparison]::Ordinal)) {
+            return 'windows-denied'
+        }
+        return $false
+    }
+    $proof['inactive_click_result']=$reply
+
+    $fixture.Close()
+    if ([TaskbarSmoke]::IsWindow($fixtureHwnd)) { throw 'Own fixture HWND was not destroyed' }
+    $null=Wait-For 'destroyed/invalid fixture HWND disappears from the open preview via WinEvent' {
+        !(Find-Task $title)
+    }
+    if ($preview.HasExited -or [TaskbarSmoke]::Preview($preview.Id) -ne $hwnd) {
+        throw 'Preview disappeared rather than dropping the destroyed fixture'
+    }
+    $proof['invalid_hwnd_removed']=$true
+    $proof.receipt_after=Stock-Receipt
+    foreach($key in $proof.receipt_before.Keys) {
+        if ($proof.receipt_after[$key] -ne $proof.receipt_before[$key]) { throw "Stock Windows changed: $key" }
+    }
+    if (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,'Закрыть панель')) { throw 'Could not click the real owned close control.' }
+    $proof['preview_exited_on_close']=$preview.WaitForExit(6000)
+    if (!$proof.preview_exited_on_close) { throw 'Close button did not exit the preview.' }
+    $proof.status='preview-observed'
+} catch {
+    $proof.status='unverified'
+    $proof['reason']=$_.Exception.Message
+    throw
+} finally {
+    [TaskbarSmoke]::RestoreCursor()
+    if ($fixture) { $fixture.Dispose() }
+    if ($otherFixture) { $otherFixture.Dispose() }
+    if ($preview) {
+        if (!$preview.HasExited) {
+            $ownedHwnd=[TaskbarSmoke]::Preview($preview.Id)
+            if ($ownedHwnd -ne [IntPtr]::Zero -and [TaskbarSmoke]::CloseOwned($ownedHwnd,$preview.Id)) {
+                $proof['preview_exited_on_close']=$preview.WaitForExit(6000)
+            }
+        }
+        $preview.Dispose()
+    }
+    $proof['receipt_after_close']=Stock-Receipt
+    if ($proof.status -eq 'preview-observed') {
+        $proof.status='verified'
+        if (!$proof.preview_exited_on_close) {
+            $proof.status='unverified'
+            $proof['reason']='Owned preview did not exit after its normal close'
+        }
+        foreach($key in $proof.receipt_before.Keys) {
+            if ($proof.receipt_after_close[$key] -ne $proof.receipt_before[$key]) {
+                $proof.status='unverified'
+                $proof['reason']="Stock Windows changed on close: $key"
+            }
+        }
+    }
+    $proof['finished_utc']=[DateTime]::UtcNow.ToString('o')
+    $proof | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $out 'preview-proof.json') -Encoding UTF8
+}
+if (!$proof.preview_exited_on_close) { throw 'Owned preview did not exit after its normal close' }
+foreach($key in $proof.receipt_before.Keys) {
+    if ($proof.receipt_after_close[$key] -ne $proof.receipt_before[$key]) { throw "Stock Windows changed on close: $key" }
+}
+Write-Host 'Real bottom row above unchanged Explorer work area; actual UI click minimized/restored owned task and closed only preview. Foreground approval recorded separately.'

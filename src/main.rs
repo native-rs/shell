@@ -9,6 +9,8 @@ mod platform;
 #[cfg(any(windows, test))]
 mod prefs;
 #[cfg(any(windows, test))]
+mod taskbar_layout;
+#[cfg(any(windows, test))]
 mod taskbar_model;
 #[cfg(windows)]
 mod taskbar_win;

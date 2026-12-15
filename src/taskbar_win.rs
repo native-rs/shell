@@ -1,25 +1,31 @@
 //! Optional, side-by-side running-windows preview. No hooks into Explorer or input.
+use crate::taskbar_layout::Layout;
 use crate::taskbar_model::{
     self, Facts, Identity, Intent, MAX_WINDOWS, Model, Observation, Ticket,
 };
+use native_ui::{Rgb, Theme};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows_sys::Win32::Graphics::Gdi::{
-    COLOR_3DFACE, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
-};
+use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows_sys::Win32::UI::Accessibility::{
+    HCF_HIGHCONTRASTON, HIGHCONTRASTW, HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent,
+};
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
 const WAKE: u32 = WM_APP + 31;
 const RESCAN_TIMER: usize = 1;
-const TILES: usize = 5;
 const MAX_EVENT_LOSSES: usize = MAX_WINDOWS * 2;
 const MAX_ENUMERATED: usize = 2048;
 
@@ -368,17 +374,119 @@ fn perform_pending(model: &mut Model, flush: bool) {
     model.invalidate(&destroyed, overflow);
 }
 
+struct Tile {
+    button: HWND,
+    ticket: Ticket,
+    // At most the visible row holds a private copy. Never keep a borrowed
+    // application's HICON alive after that application's window has gone.
+    icon: HICON,
+    caption: String,
+}
+
+impl Drop for Tile {
+    fn drop(&mut self) {
+        if !self.icon.is_null() {
+            unsafe { DestroyIcon(self.icon) };
+        }
+    }
+}
+
+fn class_icon(ticket: Ticket) -> HICON {
+    let source = ticket.id.handle as HWND;
+    if identity(source) != Some(ticket.id) {
+        return null_mut();
+    }
+    for field in [GCLP_HICONSM, GCLP_HICON] {
+        let icon = unsafe { GetClassLongPtrW(source, field) } as HICON;
+        if !icon.is_null() {
+            let owned = unsafe { CopyIcon(icon) };
+            if !owned.is_null() {
+                return owned;
+            }
+        }
+    }
+    null_mut()
+}
+
+#[derive(Clone, Copy)]
+struct Paint {
+    frame: u32,
+    edge: u32,
+    ink: u32,
+    dim: u32,
+    press: u32,
+    active: u32,
+}
+
+impl Paint {
+    fn read() -> Self {
+        let mut contrast = HIGHCONTRASTW {
+            cbSize: size_of::<HIGHCONTRASTW>() as u32,
+            ..Default::default()
+        };
+        let high = unsafe {
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                contrast.cbSize,
+                (&mut contrast as *mut HIGHCONTRASTW).cast(),
+                0,
+            ) != 0
+                && contrast.dwFlags & HCF_HIGHCONTRASTON != 0
+        };
+        if high {
+            return unsafe {
+                Self {
+                    frame: GetSysColor(COLOR_WINDOW),
+                    edge: GetSysColor(COLOR_WINDOWTEXT),
+                    ink: GetSysColor(COLOR_WINDOWTEXT),
+                    dim: GetSysColor(COLOR_WINDOWTEXT),
+                    press: GetSysColor(COLOR_WINDOW),
+                    active: GetSysColor(COLOR_HIGHLIGHT),
+                }
+            };
+        }
+        let bg = unsafe { GetSysColor(COLOR_WINDOW) };
+        let dark = (bg & 0xFF) + ((bg >> 8) & 0xFF) + ((bg >> 16) & 0xFF) < 384;
+        let theme = if dark { Theme::DARK } else { Theme::LIGHT };
+        let c = theme.colors;
+        let rgb = |color: Rgb| {
+            u32::from(color.0) | (u32::from(color.1) << 8) | (u32::from(color.2) << 16)
+        };
+        Self {
+            frame: rgb(c.canvas),
+            edge: rgb(c.edge),
+            ink: rgb(c.ink),
+            dim: rgb(c.muted),
+            press: rgb(c.pressed),
+            active: rgb(c.action),
+        }
+    }
+}
+
 struct Preview {
     model: Model,
     page: usize,
-    fixed: [HWND; 3],
-    tiles: Vec<(HWND, Ticket)>,
-    width: i32,
+    controls: [HWND; 3],
+    tiles: Vec<Tile>,
+    layout: Layout,
+    paint: Paint,
+    font: HFONT,
+    notice: Option<(Ticket, &'static str)>,
 }
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        if !self.font.is_null() {
+            unsafe { DeleteObject(self.font) };
+        }
+    }
+}
+
 impl Preview {
     fn refresh(&mut self, hwnd: HWND) {
         perform_pending(&mut self.model, true);
         self.model.update(snapshot(std::process::id()));
+        self.notice = self.notice.filter(|(ticket, _)| self.model.has(*ticket));
         PENDING.with(|slot| {
             slot.borrow_mut().known = self
                 .model
@@ -390,71 +498,352 @@ impl Preview {
         self.repaint(hwnd);
     }
 
+    fn set_layout(&mut self, hwnd: HWND, layout: Layout) {
+        let changed = self.layout.rect != layout.rect;
+        if self.layout.dpi != layout.dpi || self.font.is_null() {
+            let font = unsafe {
+                CreateFontW(
+                    -layout.px(13),
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET.into(),
+                    OUT_DEFAULT_PRECIS.into(),
+                    CLIP_DEFAULT_PRECIS.into(),
+                    CLEARTYPE_QUALITY.into(),
+                    DEFAULT_PITCH.into(),
+                    w!("Segoe UI"),
+                )
+            };
+            if !font.is_null() {
+                if !self.font.is_null() {
+                    unsafe { DeleteObject(self.font) };
+                }
+                self.font = font;
+            }
+        }
+        let [x, y, width, height] = layout.rect;
+        if changed {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+        if changed || self.layout.dpi != layout.dpi {
+            let round = layout.px(16);
+            let region = unsafe { CreateRoundRectRgn(0, 0, width + 1, height + 1, round, round) };
+            if !region.is_null() && unsafe { SetWindowRgn(hwnd, region, 1) } == 0 {
+                unsafe { DeleteObject(region) };
+            }
+        }
+        self.layout = layout;
+    }
+
     fn repaint(&mut self, hwnd: HWND) {
-        let pages = self.model.tasks.len().div_ceil(TILES).max(1);
-        self.page = self.page.min(pages - 1);
-        let tasks: Vec<_> = self
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(48);
+        let Some(layout) = primary_work()
+            .and_then(|work| Layout::new(work, dpi, self.model.tasks.len(), self.page))
+        else {
+            // If Windows removes the work area or makes it too small, close this
+            // optional surface instead of covering controls outside the new area.
+            unsafe { DestroyWindow(hwnd) };
+            return;
+        };
+        self.set_layout(hwnd, layout);
+        self.page = layout.page;
+        let first = layout.page * layout.capacity;
+        let count = layout.visible;
+        let task_keys = self
             .model
             .tasks
             .iter()
-            .skip(self.page * TILES)
-            .take(TILES)
-            .collect();
-        if !self
-            .tiles
-            .iter()
-            .map(|(_, key)| *key)
-            .eq(tasks.iter().map(|t| t.ticket))
-        {
-            for (tile, _) in self.tiles.drain(..) {
-                unsafe { DestroyWindow(tile) };
-            }
-            let cell = (self.width - 16) / TILES as i32;
-            for (index, task) in tasks.iter().enumerate() {
-                let tile = child(
-                    hwnd,
-                    w!("BUTTON"),
-                    "",
-                    [8 + index as i32 * cell, 33, cell - 4, 25],
-                );
-                if !tile.is_null() {
-                    self.tiles.push((tile, task.ticket));
+            .skip(first)
+            .take(count)
+            .map(|t| t.ticket);
+        if !self.tiles.iter().map(|t| t.ticket).eq(task_keys) {
+            let old = std::mem::take(&mut self.tiles);
+            // Retain the identity and owned icon of unchanged visible slots; when
+            // replacing a ticket, create a new HWND so a queued click cannot be
+            // repurposed for a different task on the new page.
+            let mut old = old.into_iter().map(Some).collect::<Vec<_>>();
+            for (index, task) in self.model.tasks.iter().skip(first).take(count).enumerate() {
+                let prior = old
+                    .iter_mut()
+                    .find(|t| t.as_ref().is_some_and(|t| t.ticket == task.ticket));
+                if let Some(prior) = prior {
+                    self.tiles
+                        .push(prior.take().expect("verified visible ticket"));
+                } else {
+                    let button = child(hwnd, &task.title, layout.task(index));
+                    if !button.is_null() {
+                        self.tiles.push(Tile {
+                            button,
+                            ticket: task.ticket,
+                            icon: class_icon(task.ticket),
+                            caption: task.title.clone(),
+                        });
+                    }
                 }
             }
-        }
-        for (tile, key) in &self.tiles {
-            if let Some(task) = tasks.iter().find(|task| task.ticket == *key) {
-                let state = if task.active {
-                    "● "
-                } else if task.minimized {
-                    "– "
-                } else {
-                    ""
-                };
-                unsafe { SetWindowTextW(*tile, wide(&format!("{state}{}", task.title)).as_ptr()) };
+            for tile in old.into_iter().flatten() {
+                unsafe { DestroyWindow(tile.button) };
             }
         }
-        let status = format!(
-            "Окна · {} · страница {} из {}",
-            self.model.tasks.len(),
-            self.page + 1,
-            pages
+        for (index, tile) in self.tiles.iter_mut().enumerate() {
+            position(tile.button, layout.task(index));
+            if let Some(task) = self
+                .model
+                .tasks
+                .iter()
+                .skip(first)
+                .take(count)
+                .find(|task| task.ticket == tile.ticket)
+            {
+                let caption = self
+                    .notice
+                    .filter(|(ticket, _)| *ticket == task.ticket)
+                    .map_or_else(
+                        || task.title.clone(),
+                        |(_, msg)| format!("{} · {}", msg, task.title),
+                    );
+                if tile.caption != caption {
+                    unsafe { SetWindowTextW(tile.button, wide(&caption).as_ptr()) };
+                    tile.caption = caption;
+                }
+            }
+            unsafe { InvalidateRect(tile.button, null(), 0) };
+        }
+        for (index, control) in self.controls.into_iter().enumerate() {
+            position(control, layout.control(index));
+            unsafe {
+                EnableWindow(
+                    control,
+                    i32::from(
+                        index == 2
+                            || if index == 0 {
+                                self.page > 0
+                            } else {
+                                self.page + 1 < self.layout.pages
+                            },
+                    ),
+                );
+                ShowWindow(
+                    control,
+                    if index == 2 || layout.pages > 1 {
+                        SW_SHOWNOACTIVATE
+                    } else {
+                        SW_HIDE
+                    },
+                );
+                InvalidateRect(control, null(), 0);
+            };
+        }
+        unsafe { InvalidateRect(hwnd, null(), 1) };
+    }
+
+    fn erase(&self, hwnd: HWND, dc: HDC) {
+        let mut r = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut r) } == 0 {
+            return;
+        }
+        fill(dc, &r, self.paint.frame, false);
+        fill(dc, &r, self.paint.edge, true);
+        if self.tiles.is_empty() {
+            r.left += self.layout.px(12);
+            r.right -= self.layout.px(36);
+            self.draw_text(dc, &mut r, "Нет открытых окон", self.paint.dim, DT_LEFT);
+        }
+    }
+
+    fn draw_text(
+        &self,
+        dc: HDC,
+        area: &mut RECT,
+        value: &str,
+        color: u32,
+        flags: DRAW_TEXT_FORMAT,
+    ) {
+        let value = wide(value);
+        let old_font = (!self.font.is_null()).then(|| unsafe { SelectObject(dc, self.font) });
+        unsafe {
+            let old_mode = SetBkMode(dc, TRANSPARENT as i32);
+            let old_color = SetTextColor(dc, color);
+            DrawTextW(
+                dc,
+                value.as_ptr(),
+                -1,
+                area,
+                flags | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+            SetTextColor(dc, old_color);
+            SetBkMode(dc, old_mode);
+            if let Some(old) = old_font {
+                SelectObject(dc, old);
+            }
+        }
+    }
+
+    fn draw(&self, item: &DRAWITEMSTRUCT) -> bool {
+        let mut r = item.rcItem;
+        let dc = item.hDC;
+        let pressed = item.itemState & ODS_SELECTED != 0;
+        fill(
+            dc,
+            &r,
+            if pressed {
+                self.paint.press
+            } else {
+                self.paint.frame
+            },
+            false,
         );
-        unsafe { SetWindowTextW(self.fixed[0], wide(&status).as_ptr()) };
+        if let Some(index) = self
+            .controls
+            .iter()
+            .position(|&button| button == item.hwndItem)
+        {
+            let text = ["‹", "›", "×"][index];
+            self.draw_text(
+                dc,
+                &mut r,
+                text,
+                if item.itemState & ODS_DISABLED != 0 {
+                    self.paint.dim
+                } else {
+                    self.paint.ink
+                },
+                DT_CENTER,
+            );
+            return true;
+        }
+        let Some(tile) = self.tiles.iter().find(|t| t.button == item.hwndItem) else {
+            return false;
+        };
+        let Some(task) = self.model.tasks.iter().find(|t| t.ticket == tile.ticket) else {
+            return false;
+        };
+        let (size, inset, y_mid) = (
+            self.layout.px(16),
+            self.layout.px(8),
+            (r.top + r.bottom) / 2,
+        );
+        let icon = if tile.icon.is_null() {
+            unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
+        } else {
+            tile.icon
+        };
+        let bottom = r.bottom;
+        if !icon.is_null() {
+            unsafe {
+                DrawIconEx(
+                    dc,
+                    r.left + inset,
+                    y_mid - size / 2,
+                    icon,
+                    size,
+                    size,
+                    0,
+                    null_mut(),
+                    DI_NORMAL,
+                )
+            };
+        }
+        let mid = (r.left + r.right) / 2;
+        r.left += inset + size + self.layout.px(7);
+        r.right -= inset;
+        self.draw_text(dc, &mut r, &tile.caption, self.paint.ink, DT_LEFT);
+        // No app-logo backplates: only a small neutral bar beneath the active task.
+        let half = self.layout.px(if task.active {
+            10
+        } else if task.minimized {
+            2
+        } else {
+            4
+        });
+        let indicator = RECT {
+            left: mid - half,
+            top: bottom - self.layout.px(3),
+            right: mid + half,
+            bottom,
+        };
+        fill(
+            dc,
+            &indicator,
+            if task.active {
+                self.paint.active
+            } else {
+                self.paint.dim
+            },
+            false,
+        );
+        true
     }
 }
 
-fn child(hwnd: HWND, class: *const u16, title: &str, position: [i32; 4]) -> HWND {
+fn fill(dc: HDC, bounds: &RECT, color: u32, border: bool) {
+    let brush = unsafe { CreateSolidBrush(color) };
+    if !brush.is_null() {
+        unsafe {
+            if border {
+                FrameRect(dc, bounds, brush)
+            } else {
+                FillRect(dc, bounds, brush)
+            };
+            DeleteObject(brush);
+        }
+    }
+}
+
+fn primary_work() -> Option<[i32; 4]> {
+    let display = unsafe { MonitorFromWindow(null_mut(), MONITOR_DEFAULTTOPRIMARY) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    (unsafe { GetMonitorInfoW(display, &mut info) } != 0).then_some([
+        info.rcWork.left,
+        info.rcWork.top,
+        info.rcWork.right,
+        info.rcWork.bottom,
+    ])
+}
+
+fn position(hwnd: HWND, [x, y, width, height]: [i32; 4]) {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+}
+
+fn child(hwnd: HWND, title: &str, [x, y, width, height]: [i32; 4]) -> HWND {
     unsafe {
         CreateWindowExW(
             0,
-            class,
+            w!("BUTTON"),
             wide(title).as_ptr(),
-            WS_CHILD | WS_VISIBLE,
-            position[0],
-            position[1],
-            position[2],
-            position[3],
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW as u32,
+            x,
+            y,
+            width,
+            height,
             hwnd,
             null_mut(),
             GetModuleHandleW(null()),
@@ -477,33 +866,64 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
     let state =
         unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Preview>).as_ref() };
-    if let Some(state) = state
-        && let Ok(mut state) = state.try_borrow_mut()
-    {
-        if msg == WAKE || (msg == WM_TIMER && wp == RESCAN_TIMER) {
-            unsafe { KillTimer(hwnd, RESCAN_TIMER) };
-            state.refresh(hwnd);
-            return 0;
+    if let Some(state) = state {
+        if msg == WM_DRAWITEM
+            && let Ok(state) = state.try_borrow()
+            && let Some(item) = unsafe { (lp as *const DRAWITEMSTRUCT).as_ref() }
+            && state.draw(item)
+        {
+            return 1;
         }
-        if msg == WM_COMMAND && (wp >> 16) as u16 == BN_CLICKED as u16 {
-            let command = lp as HWND;
-            if !command.is_null() {
-                if command == state.fixed[2] {
-                    unsafe { DestroyWindow(hwnd) };
-                } else if command == state.fixed[1] {
-                    state.page = (state.page + 1) % state.model.tasks.len().div_ceil(TILES).max(1);
-                    state.repaint(hwnd);
-                } else if let Some(ticket) = state
-                    .tiles
-                    .iter()
-                    .find(|(h, _)| *h == command)
-                    .map(|(_, t)| *t)
-                {
-                    perform_pending(&mut state.model, false);
-                    let status = perform(ticket, &state.model, std::process::id());
-                    unsafe { SetWindowTextW(state.fixed[0], wide(status).as_ptr()) };
-                }
+        if msg == WM_ERASEBKGND
+            && let Ok(state) = state.try_borrow()
+        {
+            state.erase(hwnd, wp as HDC);
+            return 1;
+        }
+        if let Ok(mut state) = state.try_borrow_mut() {
+            if msg == WAKE || (msg == WM_TIMER && wp == RESCAN_TIMER) {
+                unsafe { KillTimer(hwnd, RESCAN_TIMER) };
+                state.refresh(hwnd);
                 return 0;
+            }
+            if matches!(
+                msg,
+                WM_DISPLAYCHANGE
+                    | WM_DPICHANGED
+                    | WM_SETTINGCHANGE
+                    | WM_SYSCOLORCHANGE
+                    | WM_THEMECHANGED
+            ) {
+                // Relayout only, not a second enumeration or timer.
+                state.paint = Paint::read();
+                state.repaint(hwnd);
+                return 0;
+            }
+            if msg == WM_COMMAND && (wp >> 16) as u16 == BN_CLICKED as u16 {
+                let command = lp as HWND;
+                if !command.is_null() {
+                    if command == state.controls[2] {
+                        unsafe { DestroyWindow(hwnd) };
+                    } else if command == state.controls[1] {
+                        state.page = (state.page + 1).min(state.layout.pages - 1);
+                        state.repaint(hwnd);
+                    } else if command == state.controls[0] {
+                        state.page = state.page.saturating_sub(1);
+                        state.repaint(hwnd);
+                    } else if let Some(ticket) = state
+                        .tiles
+                        .iter()
+                        .find(|item| item.button == command)
+                        .map(|item| item.ticket)
+                    {
+                        perform_pending(&mut state.model, false);
+                        let status = perform(ticket, &state.model, std::process::id());
+                        state.notice = (!status.ends_with("запрос принят Windows"))
+                            .then_some((ticket, status));
+                        state.repaint(hwnd);
+                    }
+                    return 0;
+                }
             }
         }
     }
@@ -511,48 +931,34 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 pub fn show_preview() -> io::Result<()> {
+    // Opt-in process only; never change the normal GPUI launcher's DPI setup.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let class = w!("NativeShellRunningWindowsPreview01");
     let instance = unsafe { GetModuleHandleW(null()) };
     let registered = WNDCLASSW {
         lpfnWndProc: Some(procedure),
         hInstance: instance,
-        hbrBackground: (COLOR_3DFACE + 1) as HBRUSH,
         lpszClassName: class,
         ..Default::default()
     };
     if unsafe { RegisterClassW(&registered) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut monitor = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let display = unsafe { MonitorFromWindow(null_mut(), MONITOR_DEFAULTTOPRIMARY) };
-    if unsafe { GetMonitorInfoW(display, &mut monitor) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let RECT {
-        left,
-        top,
-        right,
-        bottom,
-    } = monitor.rcWork;
-    let width = (right - left - 12).min(750);
-    if width < 410 || bottom - top < 92 {
-        return Err(io::Error::other(
-            "Рабочая область слишком мала для списка окон",
-        ));
-    }
+    let work = primary_work().ok_or_else(io::Error::last_os_error)?;
+    let dpi = unsafe { GetDpiForSystem() }.max(48);
+    let initial = Layout::new(work, dpi, 0, 0)
+        .ok_or_else(|| io::Error::other("Рабочая область слишком мала для панели окон"))?;
+    let [x, y, width, height] = initial.rect;
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             class,
-            w!("native. · Окна (пробный запуск)"),
-            WS_POPUP | WS_BORDER,
-            left + (right - left - width) / 2,
-            bottom - 73,
+            w!("native. · Панель окон (пробный запуск)"),
+            WS_POPUP,
+            x,
+            y,
             width,
-            64,
+            height,
             null_mut(),
             null_mut(),
             instance,
@@ -566,19 +972,27 @@ pub fn show_preview() -> io::Result<()> {
         model: Model::default(),
         page: 0,
         tiles: Vec::new(),
-        width: width - 2,
-        fixed: [
-            child(
-                hwnd,
-                w!("STATIC"),
-                "Окна · пробный запуск",
-                [8, 8, width - 191, 20],
-            ),
-            child(hwnd, w!("BUTTON"), "Дальше", [width - 171, 4, 77, 24]),
-            child(hwnd, w!("BUTTON"), "Закрыть", [width - 88, 4, 77, 24]),
+        layout: initial,
+        paint: Paint::read(),
+        font: null_mut(),
+        notice: None,
+        controls: [
+            child(hwnd, "Предыдущая страница", initial.control(0)),
+            child(hwnd, "Следующая страница", initial.control(1)),
+            child(hwnd, "Закрыть панель", initial.control(2)),
         ],
     });
-    if model.borrow().fixed.iter().any(|handle| handle.is_null()) {
+    let edge = initial.px(16);
+    let region = unsafe { CreateRoundRectRgn(0, 0, width + 1, height + 1, edge, edge) };
+    if !region.is_null() && unsafe { SetWindowRgn(hwnd, region, 0) } == 0 {
+        unsafe { DeleteObject(region) };
+    }
+    if model
+        .borrow()
+        .controls
+        .iter()
+        .any(|handle| handle.is_null())
+    {
         unsafe { DestroyWindow(hwnd) };
         return Err(io::Error::other("Не удалось создать кнопки списка окон"));
     }
