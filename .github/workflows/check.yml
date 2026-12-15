@@ -1,0 +1,58 @@
+name: Shell checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo test --locked
+      - run: cargo fmt --all -- --check
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --release --locked
+      - name: Observe the real popup windows on stock Explorer
+        shell: powershell
+        run: ./scripts/smoke-windows.ps1 -Exe target/release/Shell.exe -Output evidence
+        timeout-minutes: 2
+      - name: Hash the verified unsigned Windows test executable
+        shell: powershell
+        run: |
+          $exe = Get-Item -LiteralPath 'target/release/Shell.exe' -ErrorAction Stop
+          $sha = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath ($exe.FullName + '.sha256') -Value "$sha  Shell.exe" -Encoding ASCII -ErrorAction Stop
+      - uses: actions/upload-artifact@v5
+        with:
+          name: shell-windows-x64-unsigned-test
+          path: |
+            target/release/Shell.exe
+            target/release/Shell.exe.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - name: Verify the installed full Path capability without enabling routes
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        shell: powershell
+        run: ./scripts/smoke-path-provider.ps1
+        timeout-minutes: 5
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: shell-windows-evidence
+          path: evidence/
+          if-no-files-found: warn
