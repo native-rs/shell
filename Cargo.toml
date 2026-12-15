@@ -1,5 +1,5 @@
 [workspace]
-members = ["."]
+members = [".", "crates/shell-guard"]
 exclude = ["vendor/native-ui", "vendor/native-contracts"]
 resolver = "3"
 

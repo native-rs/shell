@@ -2743,6 +2743,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "native-shell-guard"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "native-ui"
 version = "1.0.0"
 dependencies = [
