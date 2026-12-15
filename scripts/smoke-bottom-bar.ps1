@@ -1,12 +1,19 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Output,
-    [switch]$Session
+    [switch]$Session,
+    [string]$GuardExe,
+    [string]$FallbackFixture
 )
 $ErrorActionPreference = 'Stop'
+$supervised = $GuardExe -or $FallbackFixture
+$guardBranch = $env:GITHUB_REF -ceq 'refs/heads/qa/supervised-session-ui'
+if ($supervised -and (!$Session -or !$GuardExe -or !$FallbackFixture -or !$guardBranch)) {
+    throw 'Supervised test needs both fixture binaries and the exact hosted QA branch.'
+}
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:GITHUB_REPOSITORY -cne 'native-rs/shell' -or $env:GITHUB_ACTIONS -cne 'true' -or
-    ($env:GITHUB_REF -cne 'refs/heads/qa/session-preview' -and
+    (!$guardBranch -and $env:GITHUB_REF -cne 'refs/heads/qa/session-preview' -and
      ($env:GITHUB_REF -cne 'refs/heads/qa/bottom-bar-preview' -or $Session)) -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or
     [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
@@ -228,7 +235,21 @@ $proof=[ordered]@{
 $fixture=$null
 $otherFixture=$null
 $preview=$null
+$monitor=$null
+$journal=$null
+$fallbackLog=$null
 $hwnd=[IntPtr]::Zero
+function Owned-GuardChild([Diagnostics.Process]$Guard) {
+    $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Guard.Id) AND Name='Shell.exe'" |
+        Where-Object {
+            $path = $_.ExecutablePath
+            if ($path -and $path.StartsWith('\\?\')) { $path = $path.Substring(4) }
+            $path -ieq $binary
+        })
+    if ($children.Count -eq 1) {
+        Get-Process -Id $children[0].ProcessId -ErrorAction SilentlyContinue
+    }
+}
 try {
     if (!$proof.receipt_before.taskbar_responsive -or !$proof.receipt_before.shell_hwnd -or !$proof.receipt_before.shell_pid -or
         !$proof.receipt_before.taskbar_hwnd -or !$proof.receipt_before.taskbar_pid -or
@@ -250,8 +271,38 @@ try {
     if ($proof.fixture_pid -ne $PID) { throw 'Synthetic fixture is not owned by the smoke process' }
 
     $mode=if ($Session) {'--session-preview'} else {'--running-windows-preview'}
+    if ($supervised) { $mode='--supervised-session-preview' }
     $proof['mode']=$mode
-    $preview=Start-Process -FilePath $binary -ArgumentList $mode -NoNewWindow -PassThru
+    if ($supervised) {
+        $guard = (Resolve-Path -LiteralPath $GuardExe).Path
+        $fallback = (Resolve-Path -LiteralPath $FallbackFixture).Path
+        if ([IO.Path]::GetFileName($guard) -cne 'ShellGuard.exe' -or
+            [IO.Path]::GetFileName($fallback) -cnotmatch '^owned_lifecycle-[a-f0-9]+\.exe$') {
+            throw 'Refusing non-test fallback or wrong watchdog binary.'
+        }
+        $journal = Join-Path $out 'owned-journal.json'
+        $fallbackLog = Join-Path $out 'fallback-sentinel.txt'
+        $config = Join-Path $out 'owned-config.json'
+        if ((Test-Path -LiteralPath $journal) -or (Test-Path -LiteralPath $fallbackLog)) {
+            throw 'Expected an unused disposable fixture directory.'
+        }
+        [ordered]@{
+            native=[ordered]@{executable=$binary;arguments=@($mode)}
+            stock=[ordered]@{executable=$fallback;arguments=@('--owned-child-fixture','stock',$fallbackLog)}
+            journal=$journal
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $config -Encoding UTF8NoBOM
+        $proof['guard_sha256']=(Get-FileHash -LiteralPath $guard -Algorithm SHA256).Hash.ToLowerInvariant()
+        $proof['fallback_fixture_sha256']=(Get-FileHash -LiteralPath $fallback -Algorithm SHA256).Hash.ToLowerInvariant()
+        $monitor=Start-Process -FilePath $guard -ArgumentList @('--config',('"{0}"' -f $config)) -NoNewWindow -PassThru `
+            -RedirectStandardOutput (Join-Path $out 'guard-outcome.json')
+        $preview=Wait-For 'exactly one explicitly owned Shell child' {
+            if ($monitor.HasExited) { throw "Watchdog exited before showing Shell ($($monitor.ExitCode))" }
+            Owned-GuardChild $monitor
+        }
+        $proof['guard_pid']=$monitor.Id
+    } else {
+        $preview=Start-Process -FilePath $binary -ArgumentList $mode -NoNewWindow -PassThru
+    }
     $hwnd=Wait-For 'one exact preview HWND of the launched process' {
         if ($preview.HasExited) { throw "Preview exited before opening ($($preview.ExitCode))" }
         [TaskbarSmoke]::Preview($preview.Id)
@@ -361,6 +412,18 @@ try {
             $proof['duplicate_exit_code']=$duplicate.ExitCode
         } finally { $duplicate.Dispose() }
     }
+    if ($supervised) {
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        # If R/H do not actually reach ShellGuard, its own 15s deadline
+        # necessarily kills or replaces this exact child during the interval.
+        Start-Sleep -Milliseconds 17000
+        $sameChild=Owned-GuardChild $monitor
+        if ($monitor.HasExited -or $preview.HasExited -or !$sameChild -or $sameChild.Id -ne $preview.Id -or
+            [TaskbarSmoke]::Preview($preview.Id) -ne $hwnd -or ![TaskbarSmoke]::Responsive($hwnd)) {
+            throw 'Owned UI did not survive the watchdog heartbeat deadline.'
+        }
+        $proof['same_child_beyond_watchdog_deadline_ms']=$watch.ElapsedMilliseconds
+    }
     $proof.receipt_after=Stock-Receipt
     foreach($key in $proof.receipt_before.Keys) {
         if ($proof.receipt_after[$key] -ne $proof.receipt_before[$key]) { throw "Stock Windows changed: $key" }
@@ -370,6 +433,19 @@ try {
     if (!$proof.preview_exited_on_close) { throw 'Close button did not exit the preview.' }
     $proof['exit_code']=$preview.ExitCode
     if ($proof.exit_code -ne 0) { throw 'Unexpected exit code after a requested close' }
+    if ($supervised) {
+        if (!$monitor.WaitForExit(6000) -or $monitor.ExitCode -ne 0) {
+            throw 'The real close button did not complete ShellGuard protocol.'
+        }
+        $record=Get-Content -Raw -LiteralPath $journal | ConvertFrom-Json
+        $result=Get-Content -Raw -LiteralPath (Join-Path $out 'guard-outcome.json') | ConvertFrom-Json
+        if ($record.stage -cne 'requested_exit' -or $result.status -cne 'requested_exit' -or
+            $record.attempts -ne 1 -or @($record.failures).Count -ne 0 -or (Test-Path -LiteralPath $fallbackLog)) {
+            throw 'Requested exit must use one native attempt with no fallback; see journal.'
+        }
+        $proof['watchdog_requested_exit_single_attempt']=$true
+        $proof['fallback_fixture_not_launched']=$true
+    }
     $proof.status='preview-observed'
 } catch {
     $proof.status='unverified'
@@ -379,6 +455,21 @@ try {
     [TaskbarSmoke]::RestoreCursor()
     if ($fixture) { $fixture.Dispose() }
     if ($otherFixture) { $otherFixture.Dispose() }
+    if ($monitor -and !$monitor.HasExited) {
+        # Handle for the test-created watchdog only, never Explorer or a PID by name.
+        $stillOwned = Owned-GuardChild $monitor
+        $monitor.Kill()
+        [void]$monitor.WaitForExit(3000)
+        if (!$preview) { $preview=$stillOwned }
+        elseif ($stillOwned -and $stillOwned.Id -ne $preview.Id) {
+            $ownedHwnd=[TaskbarSmoke]::Preview($stillOwned.Id)
+            if ($ownedHwnd -ne [IntPtr]::Zero) {
+                [void][TaskbarSmoke]::CloseOwned($ownedHwnd,$stillOwned.Id)
+            }
+            $stillOwned.Dispose()
+        }
+    }
+    if ($monitor) { $monitor.Dispose() }
     if ($preview) {
         if (!$preview.HasExited) {
             $ownedHwnd=[TaskbarSmoke]::Preview($preview.Id)

@@ -8,6 +8,8 @@ mod catalog;
 mod platform;
 #[cfg(any(windows, test))]
 mod prefs;
+#[cfg(windows)]
+mod supervised;
 #[cfg(any(windows, test))]
 mod taskbar_layout;
 #[cfg(any(windows, test))]
@@ -34,7 +36,10 @@ fn main() -> std::process::ExitCode {
         .chain([0])
         .collect();
     let mode = std::env::args_os().nth(1);
-    let session = mode.as_ref().is_some_and(|arg| arg == "--session-preview");
+    let supervised = mode
+        .as_ref()
+        .is_some_and(|arg| arg == "--supervised-session-preview");
+    let session = supervised || mode.as_ref().is_some_and(|arg| arg == "--session-preview");
     let raw = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     if raw.is_null() {
         return std::process::ExitCode::FAILURE;
@@ -49,7 +54,7 @@ fn main() -> std::process::ExitCode {
         };
     }
     if session {
-        return ui::run_session();
+        return ui::run_session(supervised);
     }
     if mode
         .as_ref()

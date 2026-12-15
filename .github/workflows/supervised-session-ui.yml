@@ -1,0 +1,67 @@
+name: ShellGuard watches the real side-by-side Shell
+on:
+  push:
+    branches: [qa/supervised-session-ui]
+permissions:
+  contents: read
+jobs:
+  preview:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/supervised-session-ui'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Require exact side-by-side-only scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=1b6c460af6fdc916a358fcbc09db9e5aa7b0c4c5
+          git merge-base --is-ancestor "$base" HEAD
+          expected=$'.github/workflows/supervised-session-ui.yml\nCargo.toml\ndocs/supervised-session.md\nscripts/smoke-bottom-bar.ps1\nsrc/main.rs\nsrc/supervised.rs\nsrc/taskbar_win.rs\nsrc/ui.rs'
+          [[ "$(git diff --name-only "$base" HEAD)" == "$expected" ]]
+          git diff --exit-code HEAD -- Cargo.toml Cargo.lock crates/shell-guard src scripts
+      - name: Build Shell and independent watchdog, locate owned fallback fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Refusing a non-hosted desktop' }
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          if ($LASTEXITCODE) { throw 'Could not pin Rust' }
+          cargo +1.100.1 fmt --all -- --check
+          if ($LASTEXITCODE) { throw 'Format check failed' }
+          cargo +1.100.1 build --locked -p native-shell --bin Shell
+          if ($LASTEXITCODE) { throw 'Shell build failed' }
+          cargo +1.100.1 build --locked -p native-shell-guard --bin ShellGuard
+          if ($LASTEXITCODE) { throw 'ShellGuard build failed' }
+          $messages = cargo +1.100.1 test --locked -p native-shell-guard --test owned_lifecycle --no-run --message-format json
+          if ($LASTEXITCODE) { throw 'Could not build the disposable fallback fixture' }
+          $fixture = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'owned_lifecycle' -and $_.executable
+          } | ForEach-Object executable)
+          if ($fixture.Count -ne 1 -or !(Test-Path -LiteralPath $fixture[0])) { throw 'No unique owned fixture' }
+          "SHELL_TEST_FALLBACK=$($fixture[0])" | Add-Content -LiteralPath $env:GITHUB_ENV
+      - name: Recheck ordinary session preview without the watchdog
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/smoke-bottom-bar.ps1 -Session -Exe target/debug/Shell.exe -Output "$env:RUNNER_TEMP/shell-guard-ui-evidence/direct"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Test real UI life signals and graceful shutdown under the watchdog
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/smoke-bottom-bar.ps1 -Session -Exe target/debug/Shell.exe -GuardExe target/debug/ShellGuard.exe -FallbackFixture "$env:SHELL_TEST_FALLBACK" -Output "$env:RUNNER_TEMP/shell-guard-ui-evidence/supervised"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shell-guard-real-ui-evidence
+          path: ${{ runner.temp }}/shell-guard-ui-evidence
+          if-no-files-found: warn

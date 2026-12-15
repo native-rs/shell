@@ -3,6 +3,7 @@ use crate::{
     catalog::{self, Entry},
     platform,
     prefs::{self, Preferences},
+    supervised::Protocol,
 };
 use gpui::{prelude::*, *};
 use native_ui::{
@@ -49,7 +50,19 @@ fn follow_theme(w: &mut Window) {
 
 /// One message pump, one visible taskbar and one lazily opened Start panel.
 /// No Explorer replacement, sign-in or system hotkey registration.
-pub fn run_session() -> std::process::ExitCode {
+pub fn run_session(supervised: bool) -> std::process::ExitCode {
+    let protocol = if supervised {
+        match Protocol::connect() {
+            Ok(protocol) => Some(protocol),
+            Err(error) => {
+                eprintln!("Не удалось открыть канал ShellGuard: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    let session_protocol = protocol.clone();
     let ready = std::rc::Rc::new(std::cell::Cell::new(false));
     let observed = ready.clone();
     gpui_platform::application()
@@ -57,7 +70,10 @@ pub fn run_session() -> std::process::ExitCode {
         .run(move |cx| {
             init(Profile::DEFAULT, cx);
             let (tx, rx) = async_channel::bounded(1);
-            let mut bar = match crate::taskbar_win::open_bar(Some(tx)) {
+            if let Some(protocol) = session_protocol.as_ref() {
+                cx.set_global(protocol.clone());
+            }
+            let mut bar = match crate::taskbar_win::open_bar(Some(tx), session_protocol) {
                 Ok(bar) => Some(bar),
                 Err(error) => {
                     eprintln!("Не удалось открыть сеанс Shell: {error}");
@@ -68,7 +84,7 @@ pub fn run_session() -> std::process::ExitCode {
             let healthy = observed.clone();
             healthy.set(true);
             cx.on_app_quit(move |_| {
-                if bar.as_ref().is_some_and(|b| b.workspace_lost()) {
+                if bar.as_ref().is_some_and(|b| b.unhealthy()) {
                     observed.set(false);
                 }
                 drop(bar.take());
@@ -136,7 +152,7 @@ pub fn run_session() -> std::process::ExitCode {
             })
             .detach();
         });
-    if ready.get() {
+    if ready.get() && protocol.is_none_or(|p| p.finish().is_ok()) {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE
@@ -508,6 +524,9 @@ impl StartPanel {
                 return;
             }
             Cmd::Quit => {
+                if let Some(protocol) = cx.try_global::<Protocol>() {
+                    protocol.request_quit();
+                }
                 cx.quit();
                 return;
             }

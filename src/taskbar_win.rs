@@ -1,8 +1,8 @@
 //! Optional, side-by-side running-windows preview. No hooks into Explorer or input.
-use crate::taskbar_layout::Layout;
 use crate::taskbar_model::{
     self, Facts, Identity, Intent, MAX_WINDOWS, Model, Observation, Ticket,
 };
+use crate::{supervised::Protocol, taskbar_layout::Layout};
 use native_ui::{Rgb, Theme};
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -26,6 +26,9 @@ use windows_sys::w;
 
 const WAKE: u32 = WM_APP + 31;
 const RESCAN_TIMER: usize = 1;
+const SUPERVISOR_TIMER: usize = 2;
+const SUPERVISOR_READY: u32 = WM_APP + 32;
+const SUPERVISOR_TICK_MS: u32 = 2_000;
 const MAX_EVENT_LOSSES: usize = MAX_WINDOWS * 2;
 const MAX_ENUMERATED: usize = 2048;
 
@@ -464,7 +467,8 @@ impl Paint {
 }
 
 struct Preview {
-    workspace_lost: bool,
+    unhealthy: bool,
+    supervisor: Option<Protocol>,
     model: Model,
     page: usize,
     controls: [HWND; 3],
@@ -563,7 +567,7 @@ impl Preview {
                 self.start.is_some(),
             )
         }) else {
-            self.workspace_lost = true;
+            self.unhealthy = true;
             // If Windows removes the work area or makes it too small, close this
             // optional surface instead of covering controls outside the new area.
             unsafe { DestroyWindow(hwnd) };
@@ -913,6 +917,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     if msg == WM_DESTROY {
         unsafe {
             KillTimer(hwnd, RESCAN_TIMER);
+            KillTimer(hwnd, SUPERVISOR_TIMER);
             PostQuitMessage(0);
         }
         return 0;
@@ -934,6 +939,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return 1;
         }
         if let Ok(mut state) = state.try_borrow_mut() {
+            if msg == SUPERVISOR_READY || (msg == WM_TIMER && wp == SUPERVISOR_TIMER) {
+                if let Some(supervisor) = &state.supervisor
+                    && (unsafe { IsWindowVisible(hwnd) } == 0 || supervisor.dispatch().is_err())
+                {
+                    state.unhealthy = true;
+                    unsafe { DestroyWindow(hwnd) };
+                }
+                return 0;
+            }
             if msg == WAKE || (msg == WM_TIMER && wp == RESCAN_TIMER) {
                 unsafe { KillTimer(hwnd, RESCAN_TIMER) };
                 state.refresh(hwnd);
@@ -961,6 +975,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         // Never re-enter GPUI while inside the native window callback.
                         let _ = tx.try_send(());
                     } else if command == state.controls[2] {
+                        if let Some(supervisor) = &state.supervisor {
+                            supervisor.request_quit();
+                        }
                         unsafe { DestroyWindow(hwnd) };
                     } else if command == state.controls[1] {
                         state.page = (state.page + 1).min(state.layout.pages - 1);
@@ -991,7 +1008,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 pub fn show_preview() -> io::Result<()> {
     // Opt-in process only; never change the normal GPUI launcher's DPI setup.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let _bar = open_bar(None)?;
+    let _bar = open_bar(None, None)?;
     let mut message = MSG::default();
     loop {
         match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
@@ -1014,8 +1031,8 @@ pub(crate) struct Bar {
 }
 
 impl Bar {
-    pub(crate) fn workspace_lost(&self) -> bool {
-        self.model.borrow().workspace_lost
+    pub(crate) fn unhealthy(&self) -> bool {
+        self.model.borrow().unhealthy
     }
 }
 
@@ -1034,7 +1051,10 @@ impl Drop for Bar {
     }
 }
 
-pub(crate) fn open_bar(start: Option<async_channel::Sender<()>>) -> io::Result<Bar> {
+pub(crate) fn open_bar(
+    start: Option<async_channel::Sender<()>>,
+    supervisor: Option<Protocol>,
+) -> io::Result<Bar> {
     let class = w!("NativeShellRunningWindowsPreview01");
     let instance = unsafe { GetModuleHandleW(null()) };
     let registered = WNDCLASSW {
@@ -1074,8 +1094,10 @@ pub(crate) fn open_bar(start: Option<async_channel::Sender<()>>) -> io::Result<B
     if hwnd.is_null() {
         return Err(io::Error::last_os_error());
     }
+    let is_supervised = supervisor.is_some();
     let model = Box::new(RefCell::new(Preview {
-        workspace_lost: false,
+        unhealthy: false,
+        supervisor,
         model: Model::default(),
         page: 0,
         tiles: Vec::new(),
@@ -1129,6 +1151,12 @@ pub(crate) fn open_bar(start: Option<async_channel::Sender<()>>) -> io::Result<B
         return Err(io::Error::other("Панель закрылась при запуске"));
     }
     unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    if is_supervised
+        && (unsafe { SetTimer(hwnd, SUPERVISOR_TIMER, SUPERVISOR_TICK_MS, None) } == 0
+            || unsafe { PostMessageW(hwnd, SUPERVISOR_READY, 0, 0) } == 0)
+    {
+        return Err(io::Error::last_os_error());
+    }
     Ok(bar)
 }
 
