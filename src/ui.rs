@@ -1,4 +1,5 @@
 use crate::{
+    apps_folder,
     catalog::{self, Entry},
     platform,
     prefs::{self, Preferences},
@@ -11,10 +12,15 @@ use native_ui::{
     },
 };
 
+use std::{collections::VecDeque, sync::Arc};
+
 const MARK: &[u8] = include_bytes!("../assets/native-mark.svg");
 const TRIGGER: f32 = 52.;
-const PANEL_W: f32 = 608.;
-const PANEL_H: f32 = 480.;
+const PANEL_W: f32 = 640.;
+const PANEL_H: f32 = 594.;
+const PIN_COLS: usize = 6;
+const ICON_CACHE_SIZE: usize = 64;
+const ICONS_PER_BATCH: usize = 24;
 
 fn row() -> Div {
     div().flex().min_w_0().items_center()
@@ -64,7 +70,8 @@ pub fn run() {
                 )
             })
             .unwrap_or_else(|| Bounds::centered(None, size, cx));
-        let options = window_options(bounds, cx);
+        let mut options = window_options(bounds, cx);
+        options.window_background = WindowBackgroundAppearance::Transparent;
         let opened = cx.open_window(options, |w, cx| {
             follow_theme(w);
             cx.new(|cx| Launcher::new(w, cx))
@@ -157,20 +164,19 @@ impl Render for Launcher {
             .id("shell-launcher")
             .size_full()
             .justify_center()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(gpui_rgb(c.edge))
-            .bg(gpui_rgb(c.paper))
-            .hover(move |d| d.bg(gpui_rgb(c.hover)))
+            .text_color(gpui_rgb(c.ink))
             .cursor_pointer()
             .track_focus(&self.focus)
-            .child(svg().data(MARK).size(px(23.)).text_color(gpui_rgb(c.ink)))
+            .child(svg().data(MARK).size(px(25.)).text_color(gpui_rgb(c.ink)))
             .tooltip(|_, cx| cx.new(|_| LauncherHint).into())
             .on_click(cx.listener(|this, _, w, cx| this.toggle(w, cx)))
-            .on_key_down(cx.listener(|_, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" {
-                    cx.quit();
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, w, cx| {
+                match e.keystroke.key.as_str() {
+                    "escape" => cx.quit(),
+                    "enter" | "space" if !e.is_held => this.toggle(w, cx),
+                    _ => return,
                 }
+                cx.stop_propagation();
             }))
     }
 }
@@ -220,7 +226,7 @@ impl Scan {
             Err(e) => (None, Preferences::default(), issue(e)),
         };
         Self {
-            apps: catalog::discover(&platform::start_menu_roots()),
+            apps: apps_folder::discover(),
             prefs_file,
             prefs,
             issue: config_error,
@@ -229,6 +235,13 @@ impl Scan {
         }
     }
 }
+
+#[derive(PartialEq, Eq)]
+struct IconKey {
+    id: String,
+    pixels: i32,
+}
+type CachedIcon = (IconKey, Option<Arc<RenderImage>>);
 
 struct StartPanel {
     data: Option<Scan>,
@@ -241,6 +254,8 @@ struct StartPanel {
     root_focus: FocusHandle,
     doing: bool,
     issue: Option<String>,
+    icons: VecDeque<CachedIcon>,
+    loading_icons: bool,
     _subscription: Subscription,
 }
 
@@ -285,6 +300,8 @@ impl StartPanel {
             root_focus: cx.focus_handle(),
             doing: false,
             issue: None,
+            icons: VecDeque::new(),
+            loading_icons: false,
             _subscription: subscription,
         }
     }
@@ -310,11 +327,76 @@ impl StartPanel {
         let Some(data) = &self.data else {
             return Vec::new();
         };
-        data.prefs
-            .pins
-            .iter()
-            .filter_map(|id| data.apps.iter().position(|a| &a.id == id))
-            .collect()
+        let mut pins = Vec::new();
+        for id in &data.prefs.pins {
+            if let Some(i) = data.apps.iter().position(|a| a.matches_pin(id))
+                && !pins.contains(&i)
+            {
+                pins.push(i);
+            }
+        }
+        pins
+    }
+
+    fn icon_size(w: &Window) -> i32 {
+        (32.0 * w.scale_factor()).round().clamp(16.0, 96.0) as i32
+    }
+
+    fn request_icons(
+        &mut self,
+        apps: impl IntoIterator<Item = usize>,
+        w: &Window,
+        cx: &Context<Self>,
+    ) {
+        if self.loading_icons {
+            return;
+        }
+        let Some(data) = &self.data else { return };
+        let pixels = Self::icon_size(w);
+        let mut requests = Vec::new();
+        for app in apps.into_iter().filter_map(|i| data.apps.get(i)) {
+            let existing = |key: &IconKey| key.pixels == pixels && key.id == app.id;
+            if let Some(index) = self.icons.iter().position(|(key, _)| existing(key)) {
+                if let Some(cached) = self.icons.remove(index) {
+                    self.icons.push_back(cached);
+                }
+                continue;
+            }
+            if requests.iter().any(|(key, _)| existing(key)) {
+                continue;
+            }
+            requests.push((
+                IconKey {
+                    id: app.id.clone(),
+                    pixels,
+                },
+                app.target.clone(),
+            ));
+            if requests.len() == ICONS_PER_BATCH {
+                break;
+            }
+        }
+        if requests.is_empty() {
+            return;
+        }
+        self.loading_icons = true;
+        let task = cx.background_spawn(async move { apps_folder::icons(requests, pixels) });
+        cx.spawn_in(w, async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update_in(cx, |panel, w, cx| {
+                panel.loading_icons = false;
+                for icon in result {
+                    panel.icons.push_back(icon);
+                    while panel.icons.len() > ICON_CACHE_SIZE {
+                        if let Some((_, Some(image))) = panel.icons.pop_front() {
+                            cx.drop_image(image, Some(w));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn launch_selected(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -342,15 +424,17 @@ impl StartPanel {
         // Keep both launching and persistence off the window's input thread.
         let mut settings = d.prefs.clone();
         let store = d.prefs_file.clone();
-        let shortcut = match cmd {
-            Cmd::Launch(i) => d.apps.get(i).map(|a| a.shortcut.clone()),
+        let target = match cmd {
+            Cmd::Launch(i) => d.apps.get(i).map(|a| a.target.clone()),
             _ => None,
         };
         match cmd {
             Cmd::Pin(i) => {
                 let Some(entry) = d.apps.get(i) else { return };
-                if !settings.toggle_pin(&entry.id) {
-                    self.issue = Some("Можно закрепить до шести приложений.".into());
+                if settings.pins.iter().any(|id| entry.matches_pin(id)) {
+                    settings.pins.retain(|id| !entry.matches_pin(id));
+                } else if !settings.toggle_pin(&entry.id) {
+                    self.issue = Some("Можно закрепить до 12 приложений.".into());
                     cx.notify();
                     return;
                 }
@@ -368,7 +452,7 @@ impl StartPanel {
             use std::io;
             match cmd {
                 Cmd::Launch(_) => {
-                    platform::launch_shortcut(shortcut.as_deref().ok_or(io::ErrorKind::NotFound)?)
+                    apps_folder::launch(target.as_ref().ok_or(io::ErrorKind::NotFound)?)
                         .map(|_| None)
                 }
                 Cmd::Home => platform::open_home(settings.use_path).map(|_| None),
@@ -463,8 +547,31 @@ impl StartPanel {
             .child(label.into())
     }
 
-    fn app_icon(c: native_ui::Rgb, cx: &App) -> AnyElement {
-        icon_in(Icon::AppsAddIn, c, cx).into_any_element()
+    fn app_icon(
+        &self,
+        app: &Entry,
+        dip: f32,
+        pixels: i32,
+        c: native_ui::Rgb,
+        cx: &App,
+    ) -> AnyElement {
+        let found = self
+            .icons
+            .iter()
+            .find(|(key, _)| key.pixels == pixels && app.id == key.id);
+        let mut frame = row().size(px(dip)).flex_shrink_0().justify_center();
+        if let Some((_, Some(image))) = found {
+            frame = frame.child(
+                img(image.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            );
+        } else {
+            // The Windows icon can be absent, unreadable, or still loading.
+            // One neutral glyph, never fake app-specific artwork.
+            frame = frame.child(icon_in(Icon::AppsAddIn, c, cx));
+        }
+        frame.into_any_element()
     }
 
     fn action(
@@ -482,7 +589,18 @@ impl StartPanel {
             .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
     }
 
-    fn rows(&self, range: std::ops::Range<usize>, cx: &Context<Self>) -> Vec<Stateful<Div>> {
+    fn rows(
+        &mut self,
+        range: std::ops::Range<usize>,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> Vec<Stateful<Div>> {
+        let visible: Vec<_> = range
+            .clone()
+            .filter_map(|i| self.matches.get(i).copied())
+            .collect();
+        self.request_icons(visible, w, cx);
+        let pixels = Self::icon_size(w);
         let c = NativeTheme::get(cx).tokens.colors;
         let Some(data) = &self.data else {
             return Vec::new();
@@ -491,7 +609,7 @@ impl StartPanel {
             .filter_map(|row_index| {
                 let i = *self.matches.get(row_index)?;
                 let app = data.apps.get(i)?;
-                let pinned = data.prefs.pins.contains(&app.id);
+                let pinned = data.prefs.pins.iter().any(|id| app.matches_pin(id));
                 Some(
                     row()
                         .id(("app", i))
@@ -505,7 +623,7 @@ impl StartPanel {
                         })
                         .hover(move |d| d.bg(gpui_rgb(c.hover)))
                         .cursor_pointer()
-                        .child(Self::app_icon(c.muted, cx))
+                        .child(self.app_icon(app, 20., pixels, c.muted, cx))
                         .child(div().min_w_0().flex_1().truncate().child(app.name.clone()))
                         .child(
                             IconButton::new(
@@ -535,62 +653,72 @@ impl StartPanel {
             .collect()
     }
 
-    fn pins(&self, cx: &Context<Self>) -> Div {
-        let t = NativeTheme::get(cx);
-        let c = t.tokens.colors;
-        let mut pins = row().gap(px(5.)).w_full().h(px(60.));
+    fn pins(&self, pixels: i32, cx: &Context<Self>) -> Div {
+        let c = NativeTheme::get(cx).tokens.colors;
+        let mut grid = stack().w_full().gap(px(2.));
+        let pins = self.pinned();
         if let Some(data) = &self.data {
-            for i in self.pinned() {
-                let app = &data.apps[i];
-                pins = pins.child(
-                    stack()
-                        .w(relative(0.166))
-                        .h_full()
-                        .items_center()
-                        .justify_center()
-                        .id(("pinned-app", i))
-                        .rounded(px(6.))
-                        .gap(px(7.))
-                        .px(px(2.))
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(gpui_rgb(c.hover)))
-                        .child(Self::app_icon(c.ink, cx))
-                        .child(
-                            div()
-                                .max_w_full()
-                                .text_size(px(11.))
-                                .truncate()
-                                .child(app.name.clone()),
-                        )
-                        .on_click(
-                            cx.listener(move |this, _, w, cx| this.act(Cmd::Launch(i), w, cx)),
-                        ),
-                );
+            for entries in pins.chunks(PIN_COLS) {
+                let mut line = row().w_full().h(px(67.));
+                for &i in entries {
+                    let app = &data.apps[i];
+                    line = line.child(
+                        stack()
+                            .w(relative(1.0 / PIN_COLS as f32))
+                            .h_full()
+                            .items_center()
+                            .justify_center()
+                            .id(("pinned-app", i))
+                            .rounded(px(6.))
+                            .gap(px(6.))
+                            .px(px(4.))
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(gpui_rgb(c.hover)))
+                            .child(self.app_icon(app, 30., pixels, c.ink, cx))
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .text_size(px(11.))
+                                    .truncate()
+                                    .child(app.name.clone()),
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.act(Cmd::Launch(i), w, cx)),
+                            ),
+                    );
+                }
+                grid = grid.child(line);
             }
         }
-        if self.pinned().is_empty() {
-            pins = pins.child(
+        if pins.is_empty() {
+            grid = grid.child(
                 div()
+                    .py(px(8.))
                     .text_size(px(12.))
                     .text_color(gpui_rgb(c.muted))
-                    .child("Закрепите нужные программы значком справа от названия."),
+                    .child("Чтобы закрепить приложение, нажмите значок справа от его названия."),
             );
         }
         stack()
             .px(px(24.))
             .pt(px(14.))
             .pb(px(10.))
+            .flex_shrink_0()
             .child(Self::title("Закреплено", 15.))
-            .child(pins)
+            .child(grid)
     }
 }
 
 impl Render for StartPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let search_active = !self.query_text.trim().is_empty();
+        if !search_active {
+            self.request_icons(self.pinned(), w, cx);
+        }
+        let pixels = Self::icon_size(w);
         let theme = NativeTheme::get(cx);
         let c = theme.tokens.colors;
         let d = self.data.as_ref();
-        let search_active = !self.query_text.trim().is_empty();
         let mut header = row()
             .pt(px(18.))
             .pb(px(3.))
@@ -618,7 +746,9 @@ impl Render for StartPanel {
         let mut body = stack()
             .flex_1()
             .min_h_0()
-            .when(!search_active && d.is_some(), |b| b.child(self.pins(cx)));
+            .when(!search_active && d.is_some(), |b| {
+                b.child(self.pins(pixels, cx))
+            });
         body = body.child(
             row()
                 .h(px(35.))
@@ -653,11 +783,11 @@ impl Render for StartPanel {
                     .pt(px(14.))
                     .text_color(gpui_rgb(c.muted))
                     .child(if d.is_none() {
-                        "Ищем ярлыки в меню Windows…"
+                        "Ищем приложения Windows…"
                     } else if search_active {
                         "Ничего не найдено"
                     } else {
-                        "Ярлыков приложений не найдено"
+                        "Установленные приложения не найдены"
                     }),
             );
         } else {
@@ -671,7 +801,7 @@ impl Render for StartPanel {
                         uniform_list(
                             "shell-apps",
                             self.matches.len(),
-                            cx.processor(|this, range, _, cx| this.rows(range, cx)),
+                            cx.processor(|this, range, w, cx| this.rows(range, w, cx)),
                         )
                         .w_full()
                         .flex_1()

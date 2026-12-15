@@ -71,7 +71,8 @@ function Take-Window($window, [string]$name) {
 function Click-OwnedWindow($window,$proc) {
     $b=$window.Rect
     $x=[int](($b.Left+$b.Right)/2)
-    $y=[int](($b.Top+$b.Bottom)/2)
+    # Hit the upper stroke of the mark, not the transparent gap between strokes.
+    $y=[int]($b.Top+($b.Bottom-$b.Top)*0.42)
     $hit=[ShellProbe]::GetAncestor([ShellProbe]::WindowFromPoint((New-Object ShellProbe+Point $x,$y)),2)
     if ($hit -ne $window.Handle -or [ShellProbe]::Pid($hit) -ne $proc.Id) { throw 'Owned trigger is not clear to click.' }
     [void][ShellProbe]::SetCursorPos($x,$y)
@@ -96,19 +97,28 @@ try {
     $proc.Refresh()
     $idleOneCore=100.0*($proc.CPU-$cpu0)/$idle.Elapsed.TotalSeconds
     $idleMb=[math]::Round($proc.WorkingSet64/1MB,1)
+    $idlePrivate=[math]::Round($proc.PrivateMemorySize64/1MB,1)
     $clock.Restart()
     Click-OwnedWindow $trigger $proc
     $start=Wait-OwnedWindow $proc 390 2600
     $startTime=$clock.ElapsedMilliseconds
     Start-Sleep -Seconds 2
     Take-Window $start 'start'
+    $proc.Refresh(); $panelCpu0=$proc.CPU; $panelIdle=[Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Seconds 6
+    $proc.Refresh()
+    $panelIdleOneCore=100.0*($proc.CPU-$panelCpu0)/$panelIdle.Elapsed.TotalSeconds
     Assert-Explorer
     [pscustomobject]@{
         BinarySHA256=(Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
         TriggerWindowMs=$triggerTime
         StartWindowAfterClickMs=$startTime
         WorkingSetMiBIdle=$idleMb
+        PrivateBytesMiBIdle=$idlePrivate
         IdleCpuPercentOfOneCore=[math]::Round($idleOneCore,2)
+        OpenPanelWorkingSetMiB=[math]::Round($proc.WorkingSet64/1MB,1)
+        OpenPanelPrivateMiB=[math]::Round($proc.PrivateMemorySize64/1MB,1)
+        OpenPanelCpuPercentOfOneCore=[math]::Round($panelIdleOneCore,2)
         HostOS=[Environment]::OSVersion.VersionString
         ExplorerPid=$stockPid
     } | ConvertTo-Json | Set-Content (Join-Path $Output 'metrics.json')

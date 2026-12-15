@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, Metadata};
 use std::path::PathBuf;
 
@@ -9,7 +9,77 @@ const MAX_DEPTH: usize = 12;
 pub struct Entry {
     pub id: String,
     pub name: String,
-    pub shortcut: PathBuf,
+    pub target: Target,
+    pub aliases: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Target {
+    Shortcut(PathBuf),
+    Packaged(String),
+}
+
+impl Entry {
+    pub fn matches_pin(&self, id: &str) -> bool {
+        self.id == id || self.aliases.iter().any(|a| a == id)
+    }
+}
+
+/// PackageFamilyName is case-insensitive; preserve the Application Id exactly.
+pub fn package_key(value: &str) -> Option<String> {
+    let (family, relative) = value.split_once('!')?;
+    let (app, publisher) = family.rsplit_once('_')?;
+    let chars = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    };
+    (value.len() <= 128
+        && chars(app)
+        && chars(relative)
+        && publisher.len() == 13
+        && publisher.bytes().all(|b| b.is_ascii_alphanumeric()))
+    .then(|| format!("{}!{relative}", family.to_ascii_lowercase()))
+}
+
+pub fn reconcile(
+    mut links: Vec<Entry>,
+    packaged: Vec<(String, String)>,
+    mut link_aumid: impl FnMut(&std::path::Path) -> Option<String>,
+) -> Vec<Entry> {
+    let mut apps = BTreeMap::new();
+    for (aumid, name) in packaged {
+        if let Some(key) = package_key(&aumid) {
+            apps.entry(key.clone()).or_insert_with(|| Entry {
+                id: format!("appx:{key}"),
+                name,
+                target: Target::Packaged(aumid),
+                aliases: Vec::new(),
+            });
+        }
+    }
+    if !apps.is_empty() {
+        links.retain(|entry| {
+            let Target::Shortcut(path) = &entry.target else {
+                return true;
+            };
+            let Some(key) = link_aumid(path).and_then(|id| package_key(&id)) else {
+                return true;
+            };
+            let Some(app) = apps.get_mut(&key) else {
+                return true;
+            };
+            app.aliases.push(entry.id.clone());
+            false
+        });
+    }
+    links.extend(apps.into_values());
+    sort(&mut links);
+    links
+}
+
+fn sort(items: &mut [Entry]) {
+    items.sort_by_cached_key(|e| (e.name.to_lowercase(), e.id.clone()));
 }
 
 fn redirect(m: &Metadata) -> bool {
@@ -102,13 +172,14 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Entry> {
                     items.push(Entry {
                         id: format!("{root_key}:{relative}"),
                         name: name.into(),
-                        shortcut: path,
+                        target: Target::Shortcut(path),
+                        aliases: Vec::new(),
                     });
                 }
             }
         }
     }
-    items.sort_by_cached_key(|e| (e.name.to_lowercase(), e.id.clone()));
+    sort(&mut items);
     items
 }
 
@@ -136,7 +207,8 @@ mod tests {
         let e = Entry {
             id: "1".into(),
             name: "Новый Блокнот".into(),
-            shortcut: PathBuf::new(),
+            target: Target::Shortcut(PathBuf::new()),
+            aliases: Vec::new(),
         };
         assert_eq!(matching(&[e], "  БЛОК  НОВ "), vec![0]);
     }
@@ -159,11 +231,52 @@ mod tests {
         assert!(items[0].id.ends_with(":a/Same.lnk"));
         assert!(items[1].id.ends_with(":b/Same.LNK"));
         assert_ne!(items[0].id, items[1].id);
-        assert!(items.iter().all(|e| e.shortcut.is_absolute()));
+        assert!(
+            items
+                .iter()
+                .all(|e| matches!(&e.target, Target::Shortcut(path) if path.is_absolute()))
+        );
         let other_order = discover(&[empty, root]);
         assert_eq!(
             items.iter().map(|e| &e.id).collect::<Vec<_>>(),
             other_order.iter().map(|e| &e.id).collect::<Vec<_>>()
         );
+    }
+    #[test]
+    fn only_aumid_evidence_merges_and_old_pins_survive() {
+        let link = |id: &str| Entry {
+            id: id.into(),
+            name: "Калькулятор".into(),
+            target: Target::Shortcut(PathBuf::from(id)),
+            aliases: Vec::new(),
+        };
+        let merged = reconcile(
+            vec![link("old-pin"), link("other-same-title")],
+            vec![
+                (
+                    "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(),
+                    "Калькулятор".into(),
+                ),
+                (
+                    "microsoft.windowscalculator_8wekyb3d8bbwe!App".into(),
+                    "Дубликат".into(),
+                ),
+                (
+                    "Microsoft.WindowsCalculator_8wekyb3d8bbwe!Other".into(),
+                    "Другое".into(),
+                ),
+            ],
+            |p| {
+                (p == std::path::Path::new("old-pin"))
+                    .then(|| "microsoft.windowscalculator_8wekyb3d8bbwe!App".into())
+            },
+        );
+        assert_eq!(merged.len(), 3);
+        let app = merged.iter().find(|e| e.matches_pin("old-pin")).unwrap();
+        assert_eq!(app.name, "Калькулятор");
+        assert!(matches!(&app.target, Target::Packaged(id) if id.ends_with("!App")));
+        assert!(merged.iter().any(|e| e.id == "other-same-title"));
+        assert!(package_key("not-our-namespace:foo!Bar").is_none());
+        assert!(package_key("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App/extra").is_none());
     }
 }

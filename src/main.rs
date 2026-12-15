@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod apps_folder;
 #[cfg(any(windows, test))]
 mod catalog;
 #[cfg(windows)]
