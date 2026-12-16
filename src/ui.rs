@@ -62,6 +62,14 @@ pub fn run_session(supervised: bool) -> std::process::ExitCode {
     } else {
         None
     };
+    let (_event, stop) = if !supervised {
+        match crate::session_control::listen() {
+            Ok((event, rx)) => (Some(event), Some(rx)),
+            Err(_) => return std::process::ExitCode::FAILURE,
+        }
+    } else {
+        (None, None)
+    };
     let session_protocol = protocol.clone();
     let ready = std::rc::Rc::new(std::cell::Cell::new(false));
     let observed = ready.clone();
@@ -83,6 +91,14 @@ pub fn run_session(supervised: bool) -> std::process::ExitCode {
             };
             let healthy = observed.clone();
             healthy.set(true);
+            if let Some(rx) = stop {
+                cx.spawn(async move |cx| {
+                    if rx.recv().await.is_ok() {
+                        cx.update(|app| app.quit());
+                    }
+                })
+                .detach();
+            }
             cx.on_app_quit(move |_| {
                 if bar.as_ref().is_some_and(|b| b.unhealthy()) {
                     observed.set(false);

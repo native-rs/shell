@@ -86,7 +86,7 @@ function Assert-Explorer {
 }
 
 $clock=[Diagnostics.Stopwatch]::StartNew()
-$proc=Start-Process -FilePath $Exe -PassThru
+$proc=Start-Process -FilePath $Exe -ArgumentList '--launcher-only' -PassThru
 try {
     $trigger=Wait-OwnedWindow $proc 30 180
     $triggerTime=$clock.ElapsedMilliseconds

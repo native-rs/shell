@@ -10,6 +10,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $supervised = $GuardExe -or $FallbackFixture
 $kitBranch = $env:GITHUB_REF -ceq 'refs/heads/qa/windows-11-preview-kit'
+$installBranch = $env:GITHUB_REF -ceq 'refs/heads/qa/shell-session-setup' -and $Session -and !$supervised -and !$PackageLauncher
 $ownerBranch = $env:GITHUB_REF -ceq 'refs/heads/qa/shell-session-ownership'
 if ($OwnershipCase -and (!$ownerBranch -or !$Session -or !$supervised -or $PackageLauncher)) {
     throw 'Only the disposable ownership smoke may send session messages or close its own guard.'
@@ -23,7 +24,7 @@ if ($supervised -and (!$Session -or !$GuardExe -or !$FallbackFixture -or !$guard
 }
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:GITHUB_REPOSITORY -cne 'native-rs/shell' -or $env:GITHUB_ACTIONS -cne 'true' -or
-    (!$guardBranch -and $env:GITHUB_REF -cne 'refs/heads/qa/session-preview' -and
+    (!$guardBranch -and !$installBranch -and $env:GITHUB_REF -cne 'refs/heads/qa/session-preview' -and
      ($env:GITHUB_REF -cne 'refs/heads/qa/bottom-bar-preview' -or $Session)) -or
     $env:GITHUB_EVENT_NAME -cne 'push' -or
     [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
@@ -291,7 +292,7 @@ try {
     $proof['fixture_pid']=[TaskbarSmoke]::Owner($fixtureHwnd)
     if ($proof.fixture_pid -ne $PID) { throw 'Synthetic fixture is not owned by the smoke process' }
 
-    $mode=if ($Session) {'--session-preview'} else {'--running-windows-preview'}
+    $mode=if ($installBranch) {'--enable'} elseif ($Session) {'--session-preview'} else {'--running-windows-preview'}
     if ($supervised) { $mode='--supervised-session-preview' }
     $proof['mode']=$mode
     if ($supervised) {

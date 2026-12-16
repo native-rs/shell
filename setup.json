@@ -1,0 +1,14 @@
+{
+  "id":"native.shell",
+  "name":"Shell",
+  "version":"0.1.0",
+  "summary":"Пуск и панель окон рядом с Проводником Windows",
+  "exe":"Shell.exe",
+  "dir":"native\\Shell",
+  "arp":"native.Shell_is1",
+  "display":"Shell",
+  "aumid":"native.Shell",
+  "patient":true,
+  "register":["--native-register"],
+  "unregister":["--native-unregister"]
+}

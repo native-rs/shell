@@ -1,0 +1,61 @@
+name: Verify per-user Shell package alongside Explorer
+on:
+  push:
+    branches: [qa/shell-session-setup]
+permissions:
+  contents: read
+jobs:
+  setup:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/shell-session-setup'
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: never
+      SDK: 464e45acd02f2d439414db23b2709c9f49af5260
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: native-rs/sdk
+          ref: ${{ env.SDK }}
+          path: .native-sdk
+          persist-credentials: false
+      - name: Build Shell.exe and V3 setup restricted to this app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted Windows fixtures only' }
+          if ((git -C .native-sdk rev-parse HEAD) -cne $env:SDK) { throw 'Unexpected SDK' }
+          git -C .native-sdk apply "$pwd/installer/only-own-session.patch"
+          if ($LASTEXITCODE) { throw 'Missing setup restriction' }
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.100.1 fmt --all -- --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --release --locked -p native-shell --bin Shell --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --release --locked --manifest-path .native-sdk/Cargo.toml -p native-setup --bin native-setup
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./scripts/pack-setup-v3.ps1 -NativeSetup .native-sdk/target/release/native-setup.exe -Shell target/x86_64-pc-windows-msvc/release/Shell.exe -Output dist
+          Get-Content dist/SHA256SUMS.txt
+      - name: Cancel, install, exercise Start and windows, disable, reopen, remove
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/smoke-setup-v3.ps1 -Setup dist/ShellSetup-0.1.0-x64.exe -Binary target/x86_64-pc-windows-msvc/release/Shell.exe -Evidence evidence
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content evidence/setup-v3.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shell-session-setup-x64
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: shell-session-setup-proof
+          path: evidence/
+          if-no-files-found: warn

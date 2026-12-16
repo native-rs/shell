@@ -1097,7 +1097,7 @@ pub(crate) fn open_bar(
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             class,
-            w!("native. · Панель окон (пробный запуск)"),
+            w!("native. · Панель окон Shell"),
             WS_POPUP,
             x,
             y,

@@ -9,6 +9,8 @@ mod platform;
 #[cfg(any(windows, test))]
 mod prefs;
 #[cfg(windows)]
+mod session_control;
+#[cfg(windows)]
 mod supervised;
 #[cfg(any(windows, test))]
 mod taskbar_layout;
@@ -35,11 +37,17 @@ fn main() -> std::process::ExitCode {
         .encode_utf16()
         .chain([0])
         .collect();
-    let mode = std::env::args_os().nth(1);
-    let supervised = mode
-        .as_ref()
-        .is_some_and(|arg| arg == "--supervised-session-preview");
-    let session = supervised || mode.as_ref().is_some_and(|arg| arg == "--session-preview");
+    let mut args = std::env::args().skip(1);
+    let arg = args.next();
+    if args.next().is_some() {
+        return std::process::ExitCode::FAILURE;
+    }
+    let mode = arg.as_deref().unwrap_or("--enable");
+    let supervised = mode == "--supervised-session-preview";
+    let session = supervised || matches!(mode, "--session-preview" | "--enable");
+    if !session && !matches!(mode, "--running-windows-preview" | "--launcher-only") {
+        return std::process::ExitCode::from(session_control::command(mode).unwrap_or(1));
+    }
     let raw = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     if raw.is_null() {
         return std::process::ExitCode::FAILURE;
@@ -56,10 +64,7 @@ fn main() -> std::process::ExitCode {
     if session {
         return ui::run_session(supervised);
     }
-    if mode
-        .as_ref()
-        .is_some_and(|arg| arg == "--running-windows-preview")
-    {
+    if mode == "--running-windows-preview" {
         if let Err(error) = taskbar_win::show_preview() {
             eprintln!("Не удалось открыть список окон: {error}");
             return std::process::ExitCode::FAILURE;
