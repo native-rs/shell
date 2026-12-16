@@ -48,6 +48,11 @@ public static class SetupObservation {
     [DllImport("shell32.dll",CharSet=CharSet.Unicode)] private static extern uint ExtractIconEx(string file,int index,IntPtr large,IntPtr small,uint count);
     public static uint IconCount(string file) { return ExtractIconEx(file,-1,IntPtr.Zero,IntPtr.Zero,0); }
     public static uint Owner(IntPtr hwnd) { uint id; GetWindowThreadProcessId(hwnd, out id); return id; }
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern IntPtr FindWindow(string cls,string title);
+    public static bool Panel(uint pid) {
+        IntPtr h=FindWindow("NativeShellRunningWindowsPreview01",null);
+        return h!=IntPtr.Zero && Owner(h)==pid && IsWindowVisible(h);
+    }
     public static IntPtr Find(uint pid) {
         IntPtr found = IntPtr.Zero;
         EnumWindows((h,_)=>{
@@ -188,7 +193,7 @@ try {
     function Await-Bar($instance) {
         for ($i=0;$i -lt 160;$i++) {
             if ($instance.HasExited) { throw "Shell exited: $($instance.ExitCode)" }
-            if ([SetupObservation]::Find($instance.Id) -ne [IntPtr]::Zero) {
+            if ([SetupObservation]::Panel($instance.Id)) {
                 Check-Code $exe '--status' 0
                 return
             }
