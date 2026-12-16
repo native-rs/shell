@@ -5,7 +5,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:GITHUB_REF -cne 'refs/heads/qa/shell-session-setup' -or $env:GITHUB_REPOSITORY -cne 'native-rs/shell') {
+    $env:GITHUB_REF -cnotin @('refs/heads/main','refs/heads/release/shell-0.1.0') -or $env:GITHUB_REPOSITORY -cne 'native-rs/shell') {
     throw 'Only the disposable hosted Windows Shell job may run this smoke.'
 }
 $Setup = (Resolve-Path -LiteralPath $Setup).Path

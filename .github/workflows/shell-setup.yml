@@ -1,12 +1,12 @@
 name: Verify per-user Shell package alongside Explorer
 on:
   push:
-    branches: [qa/shell-session-setup]
+    branches: [main, release/shell-0.1.0]
 permissions:
   contents: read
 jobs:
   setup:
-    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/shell-session-setup'
+    if: github.repository == 'native-rs/shell' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/shell-0.1.0')
     runs-on: windows-2025
     timeout-minutes: 25
     env:
@@ -49,7 +49,7 @@ jobs:
           Get-Content evidence/setup-v3.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: shell-session-setup-x64
+          name: verification-only-shell-session-setup-x64
           path: dist/
           if-no-files-found: error
           compression-level: 0
