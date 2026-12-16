@@ -17,6 +17,7 @@ const TICK: Duration = Duration::from_millis(25);
 const READY: u8 = b'R';
 const HEARTBEAT: u8 = b'H';
 const REQUESTED_EXIT: u8 = b'Q';
+const SESSION_ENDING: u8 = b'E';
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +92,7 @@ impl Default for Timeouts {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Outcome {
     RequestedExit,
+    SessionEnding { forced: bool },
     StockStartedUnverified { pid: u32 },
     StockStartFailed,
     ManualRecoveryRequired,
@@ -102,6 +104,7 @@ enum Stage {
     CanTry,
     NativePending,
     RequestedExit,
+    SessionEnding,
     StockPending,
     StockStartedUnverified,
     StockStartFailed,
@@ -251,13 +254,23 @@ pub fn supervise(mut config: Config, timeouts: Timeouts) -> io::Result<Outcome> 
     while journal.state.attempts < MAX_ATTEMPTS {
         journal.state.attempts += 1;
         journal.mark(Stage::NativePending)?;
-        let failure = match config.native.command().stdout(Stdio::piped()).spawn() {
+        let failure = match config
+            .native
+            .command()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+        {
             Ok(mut child) => match watch(&mut child, timeouts) {
-                Ok(None) => {
+                Ok(Watch::RequestedExit) => {
                     journal.mark(Stage::RequestedExit)?;
                     return Ok(Outcome::RequestedExit);
                 }
-                Ok(Some(reason)) => reason,
+                Ok(Watch::SessionEnding { forced }) => {
+                    journal.mark(Stage::SessionEnding)?;
+                    return Ok(Outcome::SessionEnding { forced });
+                }
+                Ok(Watch::Fault(reason)) => reason,
                 Err(error) => {
                     // Handle is for our child exclusively, not a PID obtained from the OS.
                     let _ = terminate(&mut child);
@@ -301,6 +314,13 @@ enum Phase {
     AwaitReady,
     Alive,
     Quit,
+    Ending,
+}
+
+enum Watch {
+    RequestedExit,
+    SessionEnding { forced: bool },
+    Fault(Failure),
 }
 
 fn handle(byte: u8, phase: Phase, timeouts: Timeouts) -> Option<(Phase, Duration)> {
@@ -309,11 +329,21 @@ fn handle(byte: u8, phase: Phase, timeouts: Timeouts) -> Option<(Phase, Duration
             Some((Phase::Alive, timeouts.heartbeat))
         }
         (REQUESTED_EXIT, Phase::Alive) => Some((Phase::Quit, timeouts.graceful_exit)),
+        (SESSION_ENDING, Phase::AwaitReady | Phase::Alive | Phase::Quit) => {
+            Some((Phase::Ending, timeouts.graceful_exit))
+        }
+        (HEARTBEAT | REQUESTED_EXIT | SESSION_ENDING, Phase::Ending) => None,
         _ => None,
     }
 }
 
-fn watch(child: &mut Child, timeouts: Timeouts) -> io::Result<Option<Failure>> {
+fn watch(child: &mut Child, timeouts: Timeouts) -> io::Result<Watch> {
+    // Nobody may inherit this write end. The Windows preview treats loss of
+    // this pipe as loss of the guard independently of the visible UI loop.
+    let _lifetime = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("no child lifetime pipe"))?;
     let mut stdout = child
         .stdout
         .take()
@@ -340,25 +370,27 @@ fn watch(child: &mut Child, timeouts: Timeouts) -> io::Result<Option<Failure>> {
                 match receive.recv_timeout(TICK) {
                     Ok(byte) => match handle(byte, phase, timeouts) {
                         Some((next, _)) => phase = next,
-                        None => return Ok(Some(Failure::Protocol)),
+                        None if matches!(phase, Phase::Ending) => (),
+                        None => return Ok(Watch::Fault(Failure::Protocol)),
                     },
                     Err(_) => break,
                 }
             }
-            return Ok(if status.success() && matches!(phase, Phase::Quit) {
-                None
-            } else {
-                Some(Failure::Exited)
+            return Ok(match phase {
+                Phase::Ending => Watch::SessionEnding { forced: false },
+                Phase::Quit if status.success() => Watch::RequestedExit,
+                _ => Watch::Fault(Failure::Exited),
             });
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             terminate(child)?;
-            return Ok(Some(match phase {
-                Phase::AwaitReady => Failure::NotReady,
-                Phase::Alive => Failure::Unresponsive,
-                Phase::Quit => Failure::MissingQuit,
-            }));
+            return Ok(match phase {
+                Phase::AwaitReady => Watch::Fault(Failure::NotReady),
+                Phase::Alive => Watch::Fault(Failure::Unresponsive),
+                Phase::Quit => Watch::Fault(Failure::MissingQuit),
+                Phase::Ending => Watch::SessionEnding { forced: true },
+            });
         }
         let tick = remaining.min(TICK);
         if closed {
@@ -367,9 +399,13 @@ fn watch(child: &mut Child, timeouts: Timeouts) -> io::Result<Option<Failure>> {
         }
         match receive.recv_timeout(tick) {
             Ok(byte) => {
+                if matches!(phase, Phase::Ending) {
+                    // Irrevocable and no byte can extend the cleanup window.
+                    continue;
+                }
                 let Some((next, timeout)) = handle(byte, phase, timeouts) else {
                     terminate(child)?;
-                    return Ok(Some(Failure::Protocol));
+                    return Ok(Watch::Fault(Failure::Protocol));
                 };
                 phase = next;
                 deadline = Instant::now() + timeout;

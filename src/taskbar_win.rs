@@ -906,6 +906,13 @@ fn child(hwnd: HWND, title: &str, [x, y, width, height]: [i32; 4]) -> HWND {
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_QUERYENDSESSION {
+        // Do not tear down anything until Windows confirms the session ends.
+        return 1;
+    }
+    if msg == WM_ENDSESSION && wp == 0 {
+        return 0;
+    }
     if msg == WM_MOUSEACTIVATE {
         // Keep the real foreground app active when clicking a task button.
         return MA_NOACTIVATE as LRESULT;
@@ -937,6 +944,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         {
             state.erase(hwnd, wp as HDC);
             return 1;
+        }
+        if msg == WM_ENDSESSION
+            && let Ok(state) = state.try_borrow()
+        {
+            if let Some(supervisor) = &state.supervisor {
+                let _ = supervisor.session_ending();
+            }
+            drop(state);
+            // Destroy only the owned top-level window; do not log off.
+            unsafe { DestroyWindow(hwnd) };
+            return 0;
         }
         if let Ok(mut state) = state.try_borrow_mut() {
             if msg == SUPERVISOR_READY || (msg == WM_TIMER && wp == SUPERVISOR_TIMER) {

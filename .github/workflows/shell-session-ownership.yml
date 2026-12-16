@@ -1,0 +1,61 @@
+name: Test-owned Shell lifetime and session ending
+on:
+  push:
+    branches: [qa/shell-session-ownership]
+permissions:
+  contents: read
+jobs:
+  ownership:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/shell-session-ownership'
+    runs-on: windows-2025
+    timeout-minutes: 14
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require only scoped ownership changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=e805dc89b97e4586659bd8aabaad99c02a2346e3
+          [[ "$(git rev-parse HEAD^)" == "$base" ]]
+          expected=$'.github/workflows/shell-session-ownership.yml\ncrates/shell-guard/src/lib.rs\ncrates/shell-guard/src/main.rs\ncrates/shell-guard/tests/owned_lifecycle.rs\ndocs/shell-guard.md\nscripts/smoke-bottom-bar.ps1\nsrc/supervised.rs\nsrc/taskbar_win.rs'
+          [[ "$(git diff --name-only "$base" HEAD)" == "$expected" ]]
+      - name: Build and verify independent guard with local process fixtures
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted Windows fixtures only' }
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.100.1 fmt --all -- --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --locked -p native-shell -p native-shell-guard --bins
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.100.1 test --locked -p native-shell-guard --test owned_lifecycle
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $compile = cargo +1.100.1 test --locked -p native-shell-guard --test owned_lifecycle --no-run --message-format json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = @($compile | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'owned_lifecycle' -and $_.executable
+          } | ForEach-Object executable)
+          if ($exe.Count -ne 1 -or !(Test-Path -LiteralPath $exe[0])) { throw 'No unique owned fixture' }
+          "SHELL_TEST_FALLBACK=$($exe[0])" | Add-Content -LiteralPath $env:GITHUB_ENV
+      - name: Verify genuine UI alongside unchanged Explorer (no logoff or policy change)
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          foreach ($case in 'EndSession','GuardLoss') {
+            & pwsh -NoLogo -NoProfile -STA -File ./scripts/smoke-bottom-bar.ps1 -Session -Exe target/debug/Shell.exe -GuardExe target/debug/ShellGuard.exe -FallbackFixture "$env:SHELL_TEST_FALLBACK" -OwnershipCase $case -Output "$env:RUNNER_TEMP/shell-owned-evidence/$case"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: owned-shell-lifetime-evidence
+          path: ${{ runner.temp }}/shell-owned-evidence
+          if-no-files-found: warn

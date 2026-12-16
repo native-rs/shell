@@ -3,13 +3,18 @@ param(
     [Parameter(Mandatory)][string]$Output,
     [switch]$Session,
     [string]$PackageLauncher,
+    [ValidateSet("EndSession","GuardLoss")][string]$OwnershipCase,
     [string]$GuardExe,
     [string]$FallbackFixture
 )
 $ErrorActionPreference = 'Stop'
 $supervised = $GuardExe -or $FallbackFixture
 $kitBranch = $env:GITHUB_REF -ceq 'refs/heads/qa/windows-11-preview-kit'
-$guardBranch = $kitBranch -or $env:GITHUB_REF -ceq 'refs/heads/qa/supervised-session-ui'
+$ownerBranch = $env:GITHUB_REF -ceq 'refs/heads/qa/shell-session-ownership'
+if ($OwnershipCase -and (!$ownerBranch -or !$Session -or !$supervised -or $PackageLauncher)) {
+    throw 'Only the disposable ownership smoke may send session messages or close its own guard.'
+}
+$guardBranch = $ownerBranch -or $kitBranch -or $env:GITHUB_REF -ceq 'refs/heads/qa/supervised-session-ui'
 if ($PackageLauncher -and (!$kitBranch -or !$Session -or $supervised)) {
     throw 'Only the packaged side-by-side smoke may launch through the distributed cmd.'
 }
@@ -166,6 +171,15 @@ public static class TaskbarSmoke {
         LastClicked=h;
         return true;
     }
+    public static bool OwnedSessionMessage(IntPtr hwnd,uint process,bool query,bool confirmed) {
+        if (Owner(hwnd)!=process || Class(hwnd)!=PreviewClass) return false;
+        // The confirmation may destroy hwnd before SendMessageTimeout returns.
+        if (!query && confirmed) return PostMessage(hwnd,0x0016,new UIntPtr(1),IntPtr.Zero);
+        UIntPtr result;
+        uint message=query ? 0x0011U : 0x0016U; // only WM_QUERYENDSESSION / WM_ENDSESSION
+        return SendMessageTimeoutW(hwnd,message,confirmed ? new UIntPtr(1) : UIntPtr.Zero,
+            IntPtr.Zero,34,2000,out result) != IntPtr.Zero && (!query || result.ToUInt64()==1);
+    }
     public static bool CloseOwned(IntPtr hwnd,uint process) {
         return Owner(hwnd)==process && Class(hwnd)==PreviewClass && PostMessage(hwnd,0x0010,UIntPtr.Zero,IntPtr.Zero);
     }
@@ -242,6 +256,7 @@ $otherFixture=$null
 $preview=$null
 $monitor=$null
 $entry=$null
+$peer=$null
 $journal=$null
 $fallbackLog=$null
 $hwnd=[IntPtr]::Zero
@@ -431,6 +446,13 @@ try {
             $proof['duplicate_exit_code']=$duplicate.ExitCode
         } finally { $duplicate.Dispose() }
     }
+    if ($OwnershipCase -eq 'EndSession') {
+        if (![TaskbarSmoke]::OwnedSessionMessage($hwnd,$preview.Id,$true,$false) -or
+            ![TaskbarSmoke]::OwnedSessionMessage($hwnd,$preview.Id,$false,$false)) {
+            throw 'Query must allow shutdown; cancel must be delivered to the owned HWND.'
+        }
+        $proof['query_allowed_cancelled']= $true
+    }
     if ($supervised) {
         $watch = [Diagnostics.Stopwatch]::StartNew()
         # If R/H do not actually reach ShellGuard, its own 15s deadline
@@ -447,35 +469,75 @@ try {
     foreach($key in $proof.receipt_before.Keys) {
         if ($proof.receipt_after[$key] -ne $proof.receipt_before[$key]) { throw "Stock Windows changed: $key" }
     }
-    if (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,'Закрыть панель')) { throw 'Could not click the real owned close control.' }
-    $proof['preview_exited_on_close']=$preview.WaitForExit(6000)
-    if (!$proof.preview_exited_on_close) { throw 'Close button did not exit the preview.' }
-    if (!$supervised) {
-        if ($entry) {
-            if (!$entry.WaitForExit(6000)) { throw 'Packaged launcher did not exit with Shell' }
-            $proof['exit_code']=$entry.ExitCode
-        } else {
-            $proof['exit_code']=$preview.ExitCode
+    if ($OwnershipCase -eq 'EndSession') {
+        # Second query and targeted confirmation to the exact owned window;
+        # never call a system logoff API, never broadcast the synthetic messages.
+        if (![TaskbarSmoke]::OwnedSessionMessage($hwnd,$preview.Id,$true,$false) -or
+            ![TaskbarSmoke]::OwnedSessionMessage($hwnd,$preview.Id,$false,$true)) {
+            throw 'Confirmed session ending was not dispatched to the owned HWND.'
         }
-        if ($proof.exit_code -ne 0) { throw 'Unexpected exit code after a requested close' }
-    } else {
-        # ShellGuard owns that child handle. Our CIM-derived Process can prove
-        # termination but cannot retrieve its exit code after the handle closes.
-        # The guard reports requested_exit only after observing Q and status 0.
-        if (!$monitor.WaitForExit(6000) -or $monitor.ExitCode -ne 0) {
-            throw 'The real close button did not complete ShellGuard protocol.'
+        if (!$preview.WaitForExit(6000) -or !$monitor.WaitForExit(6000) -or $monitor.ExitCode -ne 0) {
+            throw 'Owned guard and preview did not exit after confirmed session end.'
         }
         $record=Get-Content -Raw -LiteralPath $journal | ConvertFrom-Json
         $result=Get-Content -Raw -LiteralPath (Join-Path $out 'guard-outcome.json') | ConvertFrom-Json
-        if ($record.stage -cne 'requested_exit' -or $result.status -cne 'requested_exit' -or
-            $record.attempts -ne 1 -or @($record.failures).Count -ne 0 -or (Test-Path -LiteralPath $fallbackLog)) {
-            throw 'Requested exit must use one native attempt with no fallback; see journal.'
+        if ($record.stage -cne 'session_ending' -or $result.status -cne 'session_ending' -or
+            $result.forced -or $record.attempts -ne 1 -or @($record.failures).Count -ne 0 -or
+            (Test-Path -LiteralPath $fallbackLog)) { throw 'Session end triggered a retry, fallback or force.' }
+        $proof['preview_exited_on_close']=$true
+        $proof['confirmed_session_ending_no_retry_no_fallback']=$true
+        Write-Host 'PASS: targeted query and cancellation kept the child beyond 15s; targeted confirmation stopped both without restart/fallback.'
+    } elseif ($OwnershipCase -eq 'GuardLoss') {
+        # Keep a process handle alive so exit code cannot be misattributed after PID reuse.
+        $null=$preview.Handle
+        $peer=Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -NoNewWindow -PassThru `
+            -ArgumentList @('-NoProfile','-NonInteractive','-Command','"Start-Sleep -Seconds 30"')
+        $when=[Diagnostics.Stopwatch]::StartNew()
+        $monitor.Kill() # This is the exact process returned by Start-Process.
+        if (!$monitor.WaitForExit(3000) -or !$preview.WaitForExit(3500) -or
+            $preview.ExitCode -ne 74 -or $peer.HasExited -or (Test-Path -LiteralPath $fallbackLog)) {
+            throw 'Only the exact owned Shell should self-exit when the guard pipe is lost.'
         }
-        $proof['guard_exit_code']=$monitor.ExitCode
-        $proof['native_success_confirmed_by_guard']=$true
-        $proof['watchdog_requested_exit_single_attempt']=$true
-        Write-Host "Verified owned UI PID $($proof.preview_pid) beyond watchdog deadline for $($proof.same_child_beyond_watchdog_deadline_ms) ms, then Q and exit 0; one attempt, no fallback fixture."
-        $proof['fallback_fixture_not_launched']=$true
+        $record=Get-Content -Raw -LiteralPath $journal | ConvertFrom-Json
+        if ($record.stage -cne 'native_pending' -or $record.attempts -ne 1) {
+            throw 'Guard loss did not leave the interrupted attempt explicitly unresolved.'
+        }
+        $proof['preview_exited_on_close']=$true
+        $proof['closed_owned_child_ms']=$when.ElapsedMilliseconds
+        $proof['exact_owned_child_exit_code']=$preview.ExitCode
+        $proof['other_process_and_explorer_unchanged']=$true
+        Write-Host "PASS: terminated only the owned guard; its exact UI child self-exited 74 in $($when.ElapsedMilliseconds) ms; independent process stayed alive; no fallback."
+    } else {
+        if (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,'Закрыть панель')) { throw 'Could not click the real owned close control.' }
+        $proof['preview_exited_on_close']=$preview.WaitForExit(6000)
+        if (!$proof.preview_exited_on_close) { throw 'Close button did not exit the preview.' }
+        if (!$supervised) {
+            if ($entry) {
+                if (!$entry.WaitForExit(6000)) { throw 'Packaged launcher did not exit with Shell' }
+                $proof['exit_code']=$entry.ExitCode
+            } else {
+                $proof['exit_code']=$preview.ExitCode
+            }
+            if ($proof.exit_code -ne 0) { throw 'Unexpected exit code after a requested close' }
+        } else {
+            # ShellGuard owns that child handle. Our CIM-derived Process can prove
+            # termination but cannot retrieve its exit code after the handle closes.
+            # The guard reports requested_exit only after observing Q and status 0.
+            if (!$monitor.WaitForExit(6000) -or $monitor.ExitCode -ne 0) {
+                throw 'The real close button did not complete ShellGuard protocol.'
+            }
+            $record=Get-Content -Raw -LiteralPath $journal | ConvertFrom-Json
+            $result=Get-Content -Raw -LiteralPath (Join-Path $out 'guard-outcome.json') | ConvertFrom-Json
+            if ($record.stage -cne 'requested_exit' -or $result.status -cne 'requested_exit' -or
+                $record.attempts -ne 1 -or @($record.failures).Count -ne 0 -or (Test-Path -LiteralPath $fallbackLog)) {
+                throw 'Requested exit must use one native attempt with no fallback; see journal.'
+            }
+            $proof['guard_exit_code']=$monitor.ExitCode
+            $proof['native_success_confirmed_by_guard']=$true
+            $proof['watchdog_requested_exit_single_attempt']=$true
+            Write-Host "Verified owned UI PID $($proof.preview_pid) beyond watchdog deadline for $($proof.same_child_beyond_watchdog_deadline_ms) ms, then Q and exit 0; one attempt, no fallback fixture."
+            $proof['fallback_fixture_not_launched']=$true
+        }
     }
     $proof.status='preview-observed'
 } catch {
@@ -484,6 +546,10 @@ try {
     throw
 } finally {
     [TaskbarSmoke]::RestoreCursor()
+    if ($peer) {
+        if (!$peer.HasExited) { $peer.Kill() }
+        $peer.Dispose()
+    }
     if ($fixture) { $fixture.Dispose() }
     if ($otherFixture) { $otherFixture.Dispose() }
     if ($monitor -and !$monitor.HasExited) {

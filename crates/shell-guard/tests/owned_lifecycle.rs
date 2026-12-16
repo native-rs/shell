@@ -31,6 +31,11 @@ fn fixture(mode: &str, path: &Path) -> ! {
             send(b"RHQ");
             process::exit(0);
         }
+        "session" => {
+            send(b"RHE");
+            process::exit(77); // OS may terminate a child after confirmed session end.
+        }
+        "session-hang" => send(b"RHE"),
         "zero" => {
             send(b"R");
             process::exit(0);
@@ -157,6 +162,17 @@ fn main() {
     assert_eq!(clean.journal()["attempts"], 1);
     clean.log(&["native"]);
     println!("PASS explicit exit, no fallback");
+
+    for (mode, forced) in [("session", false), ("session-hang", true)] {
+        let session = Harness::new(mode);
+        assert_eq!(session.result(), Outcome::SessionEnding { forced });
+        assert_eq!(session.journal()["attempts"], 1);
+        assert_eq!(session.journal()["stage"], "session_ending");
+        session.log(&["native"]);
+        assert_eq!(session.result(), Outcome::ManualRecoveryRequired);
+        session.log(&["native"]);
+        println!("PASS {mode}: confirmed session end never retries or invokes test fallback");
+    }
 
     let occupied = Harness::new("quit");
     let lease = File::create_new(&occupied.config.journal).unwrap();

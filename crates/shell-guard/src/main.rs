@@ -16,7 +16,7 @@ fn main() -> ExitCode {
         Ok(outcome) => {
             println!("{}", serde_json::to_string(&outcome).unwrap());
             ExitCode::from(match outcome {
-                Outcome::RequestedExit => 0,
+                Outcome::RequestedExit | Outcome::SessionEnding { .. } => 0,
                 Outcome::StockStartedUnverified { .. } => 10,
                 Outcome::StockStartFailed => 11,
                 Outcome::ManualRecoveryRequired => 12,
