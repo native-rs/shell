@@ -1,0 +1,92 @@
+name: Test Shell Desktop icon and native V3 checkbox
+on:
+  push:
+    branches: [qa/shell-setup-desktop-mark]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/shell-setup-desktop-mark'
+    runs-on: windows-2025
+    timeout-minutes: 18
+    env:
+      SDK: c4f2f3a00281db3d3b2c9724faeaada6d8b7f43a
+      BASE: c2e334aedace8bece18bf56f1bfc58d4f6e3a4e9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: native-rs/sdk
+          ref: ${{ env.SDK }}
+          path: .native-sdk
+          persist-credentials: false
+      - name: Require only installer identity changes from public v0.1.0
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+              (git rev-parse HEAD^) -cne $env:BASE -or
+              (git -C .native-sdk rev-parse HEAD) -cne $env:SDK) { throw 'Incorrect fixture or repository' }
+          $paths=@(git diff --name-only $env:BASE HEAD)
+          $paths
+          foreach ($path in $paths) {
+              if ($path -notmatch '^(\.github/workflows/qa-shell-identity\.yml|build\.rs|installer/shell-identity/[^/]+|scripts/render-shell-identity\.py|scripts/smoke-shell-identity\.ps1)$') {
+                  throw "Unexpected source change: $path"
+              }
+          }
+          $glyph=python -c "import hashlib,subprocess; print(hashlib.sha256(subprocess.check_output(['git','show','HEAD:vendor/native-ui/icons/desktop.svg'])).hexdigest())"
+          if ($LASTEXITCODE -or $glyph -cne (Get-Content installer/shell-identity/desktop.sha256 -Raw).Trim()) { throw 'Fluent Desktop glyph changed' }
+          git -C .native-sdk apply --ignore-space-change "$pwd/installer/only-own-session.patch"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C .native-sdk apply --ignore-space-change "$pwd/installer/shell-identity/sdk-ui.patch"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (Select-String .native-sdk/crates/native-setup/src/install.rs -Pattern 'close_programs') { throw 'Broad close operation must never enter Shell Setup' }
+          Copy-Item installer/shell-identity/shell-component.ico .native-sdk/crates/native-setup/assets/setup.ico
+          Copy-Item installer/shell-identity/shell-*.mask .native-sdk/crates/native-setup/assets/marks/
+          New-Item .native-sdk/crates/native-setup/src/ui -ItemType Directory -Force | Out-Null
+          Copy-Item installer/shell-identity/launch.rs .native-sdk/crates/native-setup/src/ui/launch.rs
+      - name: Build scoped unsigned Shell SDK and installer package
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --release --locked -p native-shell --bin Shell --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +1.100.1 build --release --locked --manifest-path .native-sdk/Cargo.toml -p native-setup --bin native-setup
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./scripts/pack-setup-v3.ps1 -NativeSetup .native-sdk/target/release/native-setup.exe -Shell target/x86_64-pc-windows-msvc/release/Shell.exe -Output dist
+          Invoke-WebRequest 'https://github.com/native-rs/shell/releases/download/v0.1.0/ShellSetup-0.1.0-x64.exe' -OutFile old.exe
+          Get-FileHash installer/shell-identity/shell-component.ico,dist/ShellSetup-0.1.0-x64.exe
+          @'
+          from pathlib import Path
+          import struct
+          ico=Path('installer/shell-identity/shell-component.ico').read_bytes()
+          count=struct.unpack_from('<H',ico,4)[0]
+          frames=[]
+          for i in range(count):
+              size,offset=struct.unpack_from('<II',ico,6+i*16+8)
+              frames.append(ico[offset:offset+size])
+          assert count==12 and all(f.startswith(b'\x89PNG') for f in frames)
+          for exe in ('target/x86_64-pc-windows-msvc/release/Shell.exe','dist/ShellSetup-0.1.0-x64.exe'):
+              data=Path(exe).read_bytes()
+              assert all(frame in data for frame in frames), exe
+          assert not any(frame in Path('old.exe').read_bytes() for frame in frames)
+          print('The released setup embeds none of the Desktop frames; candidate Shell and setup embed all 12.')
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Negative control on released wizard, then test genuine candidate at actual display DPI
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/smoke-shell-identity.ps1 -Baseline old.exe -Candidate dist/ShellSetup-0.1.0-x64.exe -Shell target/x86_64-pc-windows-msvc/release/Shell.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content evidence/proof.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: shell-identity-qa-evidence
+          path: evidence/
+          if-no-files-found: warn

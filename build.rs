@@ -1,4 +1,4 @@
-//! Add the existing transparent native. mark to the Windows executable's
+//! Add the existing Fluent Desktop component glyph to the Windows executable's
 //! icon resource (file, Start shortcut, ARP). Nothing executes at sign-in.
 use std::{env, fs, path::PathBuf};
 
@@ -17,13 +17,13 @@ fn resource(output: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/native-mark.ico");
+    println!("cargo:rerun-if-changed=installer/shell-identity/shell-component.ico");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
     {
         return;
     }
-    let source = include_bytes!("assets/native-mark.ico");
+    let source = include_bytes!("installer/shell-identity/shell-component.ico");
     assert_eq!(&source[..4], &[0, 0, 1, 0], "ICO type");
     let count = u16::from_le_bytes(source[4..6].try_into().unwrap());
     assert!((1..=16).contains(&count), "ICO image count");

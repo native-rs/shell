@@ -1,0 +1,154 @@
+--- a/crates/native-setup/src/ui.rs
++++ b/crates/native-setup/src/ui.rs
+@@ -2,6 +2,8 @@
+ //!
+ //! The HWND only presents the engine's stages. Install/upgrade/remove stay on a worker; no
+ //! files or registry values change when the confirmation window is only opened or dismissed.
++
++mod launch;
+
+ use crate::{
+     Manifest, Package,
+@@ -523,7 +525,6 @@
+                 (&raw const dark).cast(),
+                 4,
+             );
+-            SetWindowTheme(control(hwnd, LAUNCH), w!(""), w!(""));
+             SetWindowTheme(bar, w!(""), w!(""));
+             SendMessageW(bar, PBM_SETBKCOLOR, 0, new.rule as isize);
+             SendMessageW(bar, PBM_SETBARCOLOR, 0, new.action as isize);
+@@ -705,6 +706,7 @@
+ }
+
+ struct Colors {
++    contrast: bool,
+     dark: bool,
+     paper: COLORREF,
+     footer: COLORREF,
+@@ -781,6 +783,7 @@
+             .map(rgb)
+         };
+         Self {
++            contrast,
+             dark,
+             paper,
+             footer,
+@@ -939,6 +942,13 @@
+             0
+         }
+         WM_ERASEBKGND => 1,
++        WM_NOTIFY if l != 0 && w == usize::from(LAUNCH) => {
++            let hdr = unsafe { &*(l as *const NMHDR) };
++            if hdr.code == NM_CUSTOMDRAW && hdr.hwndFrom == control(hwnd, LAUNCH) {
++                return launch::draw(ui, unsafe { &*(l as *const NMCUSTOMDRAW) });
++            }
++            unsafe { DefWindowProcW(hwnd, message, w, l) }
++        }
+         WM_DRAWITEM => {
+             let item = unsafe { &*(l as *const DRAWITEMSTRUCT) };
+             if matches!(item.CtlID as u16, PRIMARY | SECONDARY) {
+@@ -984,6 +994,24 @@
+                     bounds.bottom - bounds.top,
+                     SWP_NOACTIVATE | SWP_NOZORDER,
+                 );
++            }
++            if ui.manifest.id == "native.shell" {
++                let module = unsafe { GetModuleHandleW(null()) };
++                let dpi = ui.dpi.get();
++                unsafe {
++                    SendMessageW(
++                        hwnd,
++                        WM_SETICON,
++                        ICON_SMALL as _,
++                        system_icon(module, dip(16, dpi)) as LPARAM,
++                    );
++                    SendMessageW(
++                        hwnd,
++                        WM_SETICON,
++                        ICON_BIG as _,
++                        system_icon(module, dip(32, dpi)) as LPARAM,
++                    );
++                }
+             }
+             ui.set_fonts(hwnd);
+             ui.layout(hwnd);
+--- a/crates/native-setup/src/mark.rs
++++ b/crates/native-setup/src/mark.rs
+@@ -4,7 +4,8 @@
+ use windows_sys::Win32::{
+     Foundation::COLORREF,
+     Graphics::Gdi::{
+-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HDC, SRCCOPY, StretchDIBits,
++        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HALFTONE, HDC, SRCCOPY,
++        SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
+     },
+ };
+
+@@ -33,16 +34,31 @@
+         let back = (paper >> index) & 255u32;
+         (front * alpha + back * (255u32 - alpha) + 127u32) / 255u32
+     };
+-    let mut image = [0u32; PIXELS];
+-    for (out, a) in image.iter_mut().zip(mask(id)) {
++    // The Shell overlay uses masks rendered at each standard DPI. 100% and
++    // 150% are both exact-size draws, not a rescaled low resolution icon.
++    let (alpha, side): (&[u8], i32) = if id == "native.shell" {
++        match dim {
++            52 => (include_bytes!("../assets/marks/shell-52.mask"), 52),
++            65 => (include_bytes!("../assets/marks/shell-65.mask"), 65),
++            78 => (include_bytes!("../assets/marks/shell-78.mask"), 78),
++            91 => (include_bytes!("../assets/marks/shell-91.mask"), 91),
++            104 => (include_bytes!("../assets/marks/shell-104.mask"), 104),
++            130 => (include_bytes!("../assets/marks/shell-130.mask"), 130),
++            _ => (include_bytes!("../assets/marks/shell-208.mask"), 208),
++        }
++    } else {
++        (mask(id), SIDE)
++    };
++    let mut image = vec![0u32; alpha.len()];
++    for (out, a) in image.iter_mut().zip(alpha) {
+         let a = u32::from(*a);
+         *out = color(0, a) << 16 | color(8, a) << 8 | color(16, a);
+     }
+     let bitmap = BITMAPINFO {
+         bmiHeader: BITMAPINFOHEADER {
+             biSize: size_of::<BITMAPINFOHEADER>() as u32,
+-            biWidth: SIDE,
+-            biHeight: -SIDE,
++            biWidth: side,
++            biHeight: -side,
+             biPlanes: 1,
+             biBitCount: 32,
+             biCompression: BI_RGB,
+@@ -51,6 +67,13 @@
+         ..Default::default()
+     };
+     unsafe {
++        let old_mode = if id == "native.shell" && side != dim {
++            let old = SetStretchBltMode(dc, HALFTONE);
++            SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
++            old
++        } else {
++            0
++        };
+         StretchDIBits(
+             dc,
+             x,
+@@ -59,12 +82,15 @@
+             dim,
+             0,
+             0,
+-            SIDE,
+-            SIDE,
++            side,
++            side,
+             image.as_ptr().cast(),
+             &bitmap,
+             DIB_RGB_COLORS,
+             SRCCOPY,
+         );
++        if old_mode != 0 {
++            SetStretchBltMode(dc, old_mode);
++        }
+     }
+ }
