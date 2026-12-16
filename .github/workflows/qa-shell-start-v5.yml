@@ -50,9 +50,9 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - uses: actions/upload-artifact@v5
-        if: success()
+        if: always() && hashFiles('target/debug/Shell.exe') != ''
         with:
-          name: shell-start-v5-preview-unsigned
+          name: shell-start-v5-candidate-not-release
           path: |
             target/debug/Shell.exe
             v5-evidence/Shell.exe.sha256

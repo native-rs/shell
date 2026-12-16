@@ -123,7 +123,7 @@ mod windows {
             && !units.iter().any(|&c| c < 32 || c == b':' as u16)
     }
 
-    fn checked_shortcut(path: &Path) -> io::Result<()> {
+    pub(crate) fn checked_shortcut(path: &Path) -> io::Result<()> {
         if !path.is_absolute()
             || !path
                 .extension()
@@ -437,6 +437,9 @@ mod windows {
         Ok(())
     }
 }
+
+#[cfg(windows)]
+pub(crate) use windows::checked_shortcut;
 
 #[cfg(windows)]
 pub use windows::{

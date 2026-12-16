@@ -70,6 +70,25 @@ function Snapshot([IntPtr]$h,[string]$name) {
        return (Get-FileHash $file).Hash
     } finally { $g.Dispose();$image.Dispose() }
 }
+function DifferentArea([string]$first,[string]$next,[string]$area) {
+    $left=[Drawing.Bitmap]::new((Join-Path $out "$first.png"))
+    $right=[Drawing.Bitmap]::new((Join-Path $out "$next.png"))
+    try {
+        if ($left.Size -ne $right.Size) { throw 'Preview unexpectedly moved or changed size' }
+        $x0=10; $x1=$left.Width-10; $y0=115; $y1=$left.Height-62
+        if ($area -eq 'hub') { $x0=$left.Width-280; $y0=72; $y1=[Math]::Min(240,$left.Height-60) }
+        $changed=0; $samples=0
+        for($y=$y0;$y -lt $y1;$y+=5) {
+            for($x=$x0;$x -lt $x1;$x+=5) {
+                if ($left.GetPixel($x,$y).ToArgb() -ne $right.GetPixel($x,$y).ToArgb()) {$changed++}
+                $samples++
+            }
+        }
+        if ($samples -lt 500 -or ($changed / $samples) -lt 0.02) {
+            throw "$area changed too little ($changed/$samples); don't confuse a caret or focus with a new section"
+        }
+    } finally { $left.Dispose(); $right.Dispose() }
+}
 function Send($p,[IntPtr]$h,[string]$keys) {
     Foreground $p $h
     $sh.SendKeys($keys)
@@ -123,9 +142,10 @@ try {
         return $p,$h
     }
     $p,$h=OpenV5
-    $home=Snapshot $h 'v5-pins-categories-no-hub'
+    $null=Snapshot $h 'v5-pins-categories-no-hub'
     Send $p $h '%a'
-    if ((Snapshot $h 'v5-all-list') -eq $home) { throw 'Category/list toggle did not change the real surface' }
+    $null=Snapshot $h 'v5-all-list'
+    DifferentArea 'v5-pins-categories-no-hub' 'v5-all-list' 'list'
     Send $p $h '^f'
     Send $p $h 'QAV5Notepad'
     $null=Snapshot $h 'v5-search'
@@ -141,10 +161,11 @@ try {
     Copy-Item -LiteralPath $hub -Destination $installedHub
     [IO.File]::WriteAllText($marker,$installedHub)
     $p,$h=OpenV5
-    $without=Snapshot $h 'v5-recent-app'
+    $null=Snapshot $h 'v5-recent-app'
     $dpi=[ProbeStart]::GetDpiForWindow($h)
     Send $p $h '%h'
-    if ((Snapshot $h 'v5-optional-hub') -eq $without) { throw 'Installed Hub panel did not open' }
+    $null=Snapshot $h 'v5-optional-hub'
+    DifferentArea 'v5-recent-app' 'v5-optional-hub' 'hub'
     Send $p $h '{ESC}'
     Send $p $h '{ESC}'
     if (!$p.WaitForExit(10000) -or [ProbeStart]::Tray() -ne $tray) { throw 'Explicit preview did not close cleanly with Explorer intact' }

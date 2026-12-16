@@ -426,7 +426,7 @@ impl Scan {
             .as_ref()
             .is_some_and(|p| matches!(p.try_exists(), Ok(false)))
         {
-            prefs.pins = start_model::suggestions(&apps);
+            prefs.pins = apps_folder::suggested_pins(&apps);
         }
         let recent_ids = prefs_file
             .as_ref()
@@ -1418,7 +1418,7 @@ impl Render for StartPanel {
             .rounded(px(8.))
             .border_1()
             .border_color(gpui_rgb(c.rule))
-            .bg(gpui_rgb(c.paper))
+            .bg(gpui_rgb(c.canvas))
             .text_color(gpui_rgb(c.ink))
             .text_size(px(13.))
             .font_family(theme.tokens.typography.family)

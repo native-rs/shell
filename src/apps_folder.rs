@@ -4,7 +4,13 @@ use crate::catalog::{self, Entry, Target};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
-use std::{io, os::windows::ffi::OsStrExt, path::Path, sync::Arc};
+use std::{
+    io,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    os::windows::fs::MetadataExt,
+    path::{Component, Path, PathBuf, Prefix},
+    sync::Arc,
+};
 use windows::{
     Win32::{
         Foundation::{PROPERTYKEY, SIZE},
@@ -13,15 +19,16 @@ use windows::{
             DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC,
         },
         System::Com::{
-            CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+            CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
+            COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            CoUninitialize, IPersistFile, STGM_READ,
         },
         UI::Shell::{
             AO_NONE, ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder,
             IApplicationActivationManager, IEnumShellItems, IShellItem, IShellItem2,
-            IShellItemImageFactory, KNOWN_FOLDER_FLAG, SHCreateItemFromParsingName,
+            IShellItemImageFactory, IShellLinkW, KNOWN_FOLDER_FLAG, SHCreateItemFromParsingName,
             SHGetKnownFolderItem, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING,
-            SIIGBF_ICONONLY, SIIGBF_SCALEUP,
+            SIIGBF_ICONONLY, SIIGBF_SCALEUP, ShellLink,
         },
     },
     core::{GUID, Interface, PCWSTR, PWSTR},
@@ -123,6 +130,47 @@ pub fn discover() -> Vec<Entry> {
     };
     catalog::reconcile(links, packages().unwrap_or_default(), |p| {
         app_id(&shortcut_item(p)?)
+    })
+}
+
+// First-run suggestions are a subset, never a fallback for stale user pins.
+// Read the local shell link's recorded target, without resolving, following a
+// network path, reading arguments, or executing anything during discovery.
+fn local_link_has_program(path: &Path) -> bool {
+    if crate::platform::checked_shortcut(path).is_err() {
+        return false;
+    }
+    let result = (|| -> Option<PathBuf> {
+        let link: IShellLinkW =
+            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
+        let source: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        unsafe {
+            link.cast::<IPersistFile>()
+                .ok()?
+                .Load(PCWSTR(source.as_ptr()), STGM_READ)
+        }
+        .ok()?;
+        let mut target = vec![0u16; 32768];
+        unsafe { link.GetPath(&mut target, std::ptr::null_mut(), 0) }.ok()?;
+        let end = target.iter().position(|&n| n == 0)?;
+        Some(std::ffi::OsString::from_wide(&target[..end]).into())
+    })();
+    result.is_some_and(|p| {
+        p.is_absolute()
+            && matches!(p.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+            && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"))
+            && !p.components().any(|c| matches!(c, Component::ParentDir))
+            && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0)
+    })
+}
+
+pub fn suggested_pins(apps: &[Entry]) -> Vec<String> {
+    let Ok(_apartment) = Apartment::new() else {
+        return Vec::new();
+    };
+    crate::start_model::suggestions(apps, |target| match target {
+        Target::Packaged(id) => package_item(id).is_some(),
+        Target::Shortcut(path) => local_link_has_program(path),
     })
 }
 

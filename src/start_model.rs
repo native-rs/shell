@@ -1,5 +1,5 @@
 //! V5 Start presentation from real catalogue entries; never invents apps or documents.
-use crate::catalog::Entry;
+use crate::catalog::{Entry, Target};
 
 #[cfg(windows)]
 pub const PIN_COLS: usize = 8;
@@ -131,9 +131,9 @@ pub fn indices_for_ids(apps: &[Entry], ids: &[String]) -> Vec<usize> {
     result
 }
 
-pub fn suggestions(apps: &[Entry]) -> Vec<String> {
+pub fn suggestions(apps: &[Entry], mut target_exists: impl FnMut(&Target) -> bool) -> Vec<String> {
     const STARTERS: &[&[&str]] = &[
-        &["microsoft edge", "google chrome", "firefox"],
+        &["microsoft edge"],
         &["word", "microsoft word"],
         &["excel", "microsoft excel"],
         &["powerpoint", "microsoft powerpoint"],
@@ -149,12 +149,18 @@ pub fn suggestions(apps: &[Entry]) -> Vec<String> {
         &["onenote"],
         &["path", "path preview", "проводник", "file explorer"],
         &["терминал", "terminal", "windows terminal"],
+        &["google chrome"],
+        &["firefox"],
+        &["ножницы", "snipping tool"],
+        &["windows media player", "проигрыватель windows media"],
     ];
     let mut ids = Vec::new();
     for aliases in STARTERS {
         if let Some(app) = aliases.iter().find_map(|name| {
-            apps.iter()
-                .find(|app| app.name.eq_ignore_ascii_case(name) || app.name.to_lowercase() == *name)
+            apps.iter().find(|app| {
+                (app.name.eq_ignore_ascii_case(name) || app.name.to_lowercase() == *name)
+                    && target_exists(&app.target)
+            })
         }) && !ids.contains(&app.id)
         {
             ids.push(app.id.clone());
@@ -186,7 +192,8 @@ mod tests {
             app("Неизвестный ярлык", "other"),
         ];
         items[0].aliases.push("older".into());
-        assert_eq!(suggestions(&items), ["fire", "calc"]);
+        assert_eq!(suggestions(&items, |_| true), ["calc", "fire"]);
+        assert!(suggestions(&items, |_| false).is_empty());
         assert_eq!(
             indices_for_ids(
                 &items,
