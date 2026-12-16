@@ -1,0 +1,90 @@
+name: Ship the tested Shell session installer
+on:
+  push:
+    branches: [stable-release/shell-0.1.0]
+    paths: ['.github/workflows/ship-session.yml']
+permissions: {}
+concurrency:
+  group: ship-shell-v0.1.0
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/stable-release/shell-0.1.0' && github.event_name == 'push' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: native-rs/shell
+      EXPECT: c2e334aedace8bece18bf56f1bfc58d4f6e3a4e9
+      MAIN: c676e78867c2072f07809ef4376bc7cfdf62810b
+      PRODUCT: 986ce8800a3c1d58abaa698ce415c9ecf10c75a0
+      TREE: 82b373216c5e2a2adf16eb0468e28309366b98e0
+      RUN: '49773073191'
+      ART: '16985533287'
+      ARCHIVE_SHA: b322e4a7a6bc6fbbea1cad0782da30ec0f6abb941cd9185506371b969c10693c
+      SETUP_SHA: 2a0283861c95badc1ba7d92d8f134afc6272521c3b3c73f2fd8f10ff31d81ebc
+      NOTES_SHA: 90eecc38e953b446faeaeefc7907ae4b285206c657f549b868e92da286de33b7
+      TAG: v0.1.0
+      EXE: ShellSetup-0.1.0-x64.exe
+    steps:
+      - name: Verify the exact tested commit, provenance and asset bytes before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          api="repos/$REPO"
+          test "$(gh api "$api/commits/$GITHUB_SHA" --jq '.parents[0].sha')" = "$MAIN"
+          gh api "$api/commits/main" | jq -e --arg merge "$MAIN" --arg prod "$PRODUCT" --arg tree "$TREE" '
+            .sha==$merge and .parents[1].sha==$prod and .commit.tree.sha==$tree'
+          test "$(gh api "$api/commits/$PRODUCT" --jq '.parents[0].sha')" = "$EXPECT"
+          for id in 49775095191 49775032002; do
+            gh api "$api/actions/runs/$id" | jq -e --arg prod "$PRODUCT" '.head_sha==$prod and .conclusion=="success"'
+          done
+          gh api "$api/actions/runs/$RUN" | jq -e --arg sha "$EXPECT" '
+            .head_sha == $sha and .head_branch == "qa/shell-session-setup" and
+            .path == ".github/workflows/shell-setup.yml" and .event == "push" and .conclusion == "success"'
+          gh api "$api/actions/artifacts/$ART" | jq -e --arg sha "$EXPECT" --arg zip "sha256:$ARCHIVE_SHA" --argjson run "$RUN" '
+            .workflow_run.head_sha == $sha and .workflow_run.id == $run and
+            (.expired | not) and .digest == $zip and .name == "shell-session-setup-x64"'
+          gh api "$api/actions/artifacts/$ART/zip" > verified.zip
+          echo "$ARCHIVE_SHA  verified.zip" | sha256sum -c
+          gh api "$api/contents/release-notes/0.1.0.md?ref=$EXPECT" --jq .content | base64 --decode > notes.md
+          echo "$NOTES_SHA  notes.md" | sha256sum -c
+          cat >> notes.md <<'END'
+
+          **Проверка выпуска.** На Windows Server 2025 x64 при 96 DPI проверены [установка, запуск, закрытие и удаление](https://github.com/native-rs/shell/actions/runs/49773073191) и [управление через Hub](https://github.com/native-rs/hub/actions/runs/49774532473). На Windows 11 работа с двумя мониторами и масштабом 150% не проверена.
+
+          Тег указывает на [точную ревизию сборки](https://github.com/native-rs/shell/commit/c2e334aedace8bece18bf56f1bfc58d4f6e3a4e9). В исходниках тега есть тестовый стенд. В установщик входят только Shell.exe, лицензии и уведомления. [Сопровождаемые исходники и контрольные суммы](https://github.com/native-rs/shell/blob/c676e78867c2072f07809ef4376bc7cfdf62810b/docs/package-0.1.0.md).
+          END
+          python3 - <<'PY'
+          import hashlib, os, pathlib, zipfile
+          name=os.environ['EXE']
+          with zipfile.ZipFile('verified.zip') as z:
+              assert sorted(z.namelist()) == ['SHA256SUMS.txt', name]
+              data=z.read(name)
+              expected=os.environ['SETUP_SHA']
+              assert z.read('SHA256SUMS.txt').decode('ascii').strip()==f'{expected}  {name}'
+              assert hashlib.sha256(data).hexdigest()==expected
+              pathlib.Path(name).write_bytes(data)
+              pathlib.Path('SHA256SUMS.txt').write_bytes(z.read('SHA256SUMS.txt'))
+          PY
+          echo "$SETUP_SHA  $EXE" | sha256sum -c
+          sum=$(sha256sum SHA256SUMS.txt | cut -d ' ' -f1)
+          gh api "$api/releases?per_page=100" | jq -e 'length == 0'
+          gh api "$api/tags?per_page=100" | jq -e 'length == 0'
+          gh release create "$TAG" --repo "$REPO" --draft --target "$EXPECT" --title 'Shell 0.1.0 · Пуск и панель окон' --notes-file notes.md "$EXE" SHA256SUMS.txt
+          gh api "$api/releases?per_page=100" | jq -e --arg tag "$TAG" 'map(select(.tag_name==$tag)) | select(length==1) | .[0]' > draft.json
+          cat draft.json |
+            jq -e --arg sha "$EXPECT" --arg exe "$EXE" --arg digest "sha256:$SETUP_SHA" --arg checksum "sha256:$sum" '
+              .draft and (.prerelease|not) and .target_commitish==$sha and
+              (.assets | length)==2 and all(.assets[]; .state=="uploaded") and
+              any(.assets[]; .name==$exe and .digest==$digest) and
+              any(.assets[]; .name=="SHA256SUMS.txt" and .digest==$checksum)'
+          test "$(gh api "$api/commits/main" --jq .sha)" = "$MAIN"
+          gh api --method PATCH "$api/releases/$(jq -r '.id' draft.json)" -F draft=false -f make_latest=true --jq .html_url
+          test "$(gh api "$api/commits/$TAG" --jq '.sha')" = "$EXPECT"
+          test "$(gh api "$api/releases/latest" --jq '.tag_name')" = "$TAG"
+          gh release view "$TAG" --repo "$REPO" --json url,assets,isDraft,isPrerelease
