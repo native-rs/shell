@@ -155,7 +155,12 @@ try {
     }
     $h=$p.MainWindowHandle
     $pref=0
-    if ([ShellSetupQa]::DwmGetWindowAttribute($h,33,[ref]$pref,4) -ne 0 -or $pref -ne 3) { throw 'Missing shared DWM small-corner preference' }
+    $border=0
+    $cornerRc=[ShellSetupQa]::DwmGetWindowAttribute($h,33,[ref]$pref,4)
+    $borderRc=[ShellSetupQa]::DwmGetWindowAttribute($h,34,[ref]$border,4)
+    if ($cornerRc -ne 0 -or $pref -ne 2 -or $borderRc -ne 0 -or $border -ne -2) {
+        throw "Shared Path DWM preferences mismatched: corner=$pref HRESULT=$cornerRc, border=$border HRESULT=$borderRc"
+    }
     $check=[ShellSetupQa]::GetDlgItem($h,101)
     $install=[ShellSetupQa]::GetDlgItem($h,1)
     Require-Toggle $check 0
@@ -194,7 +199,7 @@ try {
     @{
         baselineSha=(Get-FileHash $baseline).Hash; baseline=$before
         setupSha=(Get-FileHash $candidate).Hash; shellSha=$actual
-        unchecked=$correct; checked=$checked; done=$done; framePreference=$pref
+        unchecked=$correct; checked=$checked; done=$done; framePreference=$pref; frameBorder=$border
         explicitKeyboardInstall=$true; tabSpacePointerUiaChecked=$true; noAutolaunch=$true; explorerUnchanged=$true
     } | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $out 'proof.json')
 } finally {

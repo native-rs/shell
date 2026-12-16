@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -27,8 +27,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-              (git rev-parse HEAD^) -cne $env:BASE -or
+          git merge-base --is-ancestor $env:BASE HEAD
+          if ($LASTEXITCODE -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
               (git -C .native-sdk rev-parse HEAD) -cne $env:SDK) { throw 'Incorrect fixture or repository' }
           $paths=@(git diff --name-only $env:BASE HEAD)
           $paths
@@ -84,6 +84,13 @@ jobs:
           & pwsh -NoLogo -NoProfile -STA -File ./scripts/smoke-shell-identity.ps1 -Baseline old.exe -Candidate dist/ShellSetup-0.1.0-x64.exe -Shell target/x86_64-pc-windows-msvc/release/Shell.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-Content evidence/proof.json
+          if (!(Test-Path evidence/proof.json)) { throw 'Missing verified receipt' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shell-identity-unsigned-qa-only
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
