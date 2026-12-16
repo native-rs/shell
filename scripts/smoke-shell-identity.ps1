@@ -2,7 +2,7 @@ param([string]$Baseline,[string]$Candidate,[string]$Shell)
 $ErrorActionPreference='Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:GITHUB_REPOSITORY -cne 'native-rs/shell' -or
-    $env:GITHUB_REF -cne 'refs/heads/qa/shell-setup-desktop-mark') { throw 'Disposable hosted Shell only' }
+    $env:GITHUB_REF -cnotin @('refs/heads/qa/shell-setup-desktop-mark','refs/heads/qa/shell-setup-desktop-input')) { throw 'Disposable hosted Shell only' }
 $baseline=(Resolve-Path $Baseline).Path
 $candidate=(Resolve-Path $Candidate).Path
 $shell=(Resolve-Path $Shell).Path
@@ -67,7 +67,7 @@ function Open-Owned($file) {
     Wait-For { [ShellSetupQa]::GetForegroundWindow() -eq $proc.MainWindowHandle } 'Wizard not foreground'
     return $proc
 }
-function Snapshot($proc,[string]$n) {
+function Snapshot($proc,[string]$n,[bool]$checkboxExpected=$true) {
     $h=$proc.MainWindowHandle
     $client = [ShellSetupQa+Rect]::new()
     $rect = [ShellSetupQa+Rect]::new()
@@ -97,6 +97,7 @@ function Snapshot($proc,[string]$n) {
                 if ($known -or $painted) { $union++ }
             }
         }
+        if (!$checkboxExpected) { return @{ dpi=$dpi; image=$n; glyph=[Math]::Round($inter/[Math]::Max(1,$union),3) } }
         $check=[ShellSetupQa]::GetDlgItem($h,101)
         $cr=[ShellSetupQa+Rect]::new()
         if (![ShellSetupQa]::GetWindowRect($check,[ref]$cr)) { throw 'Missing checkbox bounds' }
@@ -124,16 +125,19 @@ function Tab-To($p,$h) {
     }
     throw 'Tab did not reach expected native control'
 }
-function Toggle-State($hwnd) {
-    $e=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
-    $pattern=$e.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
-    return [int]$pattern.Current.ToggleState
+function Uia-Control($hwnd,$kind) {
+    $el=[Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    $pattern=$null
+    if ($el.TryGetCurrentPattern($kind,[ref]$pattern)) { return $pattern }
+    # Some hosted environments do not supply UIA proxy patterns for this
+    # HWND. Compare the shipped baseline rather than call it accessible.
+    return $null
 }
-function Require-Toggle($hwnd,$count) {
+function Require-Toggle($hwnd,$count,$pattern=$null) {
     Wait-For {
-        (Toggle-State $hwnd) -eq $count -and
+        (!$pattern -or [int]$pattern.Current.ToggleState -eq $count) -and
         [ShellSetupQa]::SendMessageW($hwnd,0xf0,[UIntPtr]::Zero,[IntPtr]::Zero).ToInt64() -eq $count
-    } "UIA and BM_GETCHECK did not agree on $count"
+    } "Native checkbox did not reach $count"
 }
 $p=$null
 $old=$null
@@ -141,6 +145,8 @@ try {
     $old=Open-Owned $baseline
     Start-Sleep -Milliseconds 450
     $before=Snapshot $old '01-published-generic'
+    $oldCheck=[bool](Uia-Control ([ShellSetupQa]::GetDlgItem($old.MainWindowHandle,101)) ([Windows.Automation.TogglePattern]::Pattern))
+    $oldInstall=[bool](Uia-Control ([ShellSetupQa]::GetDlgItem($old.MainWindowHandle,1)) ([Windows.Automation.InvokePattern]::Pattern))
     if ($before.glyph -ge .65 -or $before.boxSpan -ge [Math]::Round(16*$before.dpi/96.0)) {
         throw 'Regression fixture did not detect the old mark and native XP-style checkbox'
     }
@@ -166,26 +172,31 @@ try {
     Write-Host "Corner round preference confirmed; optional border read HRESULT=$borderRc"
     $check=[ShellSetupQa]::GetDlgItem($h,101)
     $install=[ShellSetupQa]::GetDlgItem($h,1)
-    Require-Toggle $check 0
+    $toggle=Uia-Control $check ([Windows.Automation.TogglePattern]::Pattern)
+    $invoke=Uia-Control $install ([Windows.Automation.InvokePattern]::Pattern)
+    Write-Host "UIA patterns: released toggle=$oldCheck invoke=$oldInstall; candidate toggle=$([bool]$toggle) invoke=$([bool]$invoke)"
+    Require-Toggle $check 0 $toggle
     Tab-To $p $check
     $wsh.SendKeys(' ')
-    Require-Toggle $check 1
-    Write-Host 'Tab and Space changed the real accessible checkbox'
+    Require-Toggle $check 1 $toggle
+    Write-Host 'Tab and Space changed the real native checkbox'
     $checked=Snapshot $p '03-desktop-checked-focused'
-    $uia=[Windows.Automation.AutomationElement]::FromHandle($check)
-    $uia.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
-    Require-Toggle $check 0
-    Write-Host 'UIA TogglePattern unchecked the same native control'
+    if ($toggle) {
+        $toggle.Toggle()
+        Write-Host 'UIA TogglePattern unchecked the same native control'
+    } else {
+        $wsh.SendKeys(' ')
+    }
+    Require-Toggle $check 0 $toggle
     $cr=[ShellSetupQa+Rect]::new()
     if (![ShellSetupQa]::GetWindowRect($check,[ref]$cr) -or [ShellSetupQa]::GetForegroundWindow() -ne $h) { throw 'Cannot click owned checkbox' }
     [void][ShellSetupQa]::SetCursorPos(($cr.L+8),([int](($cr.T+$cr.B)/2)))
     [ShellSetupQa]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
     [ShellSetupQa]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
-    Require-Toggle $check 1
+    Require-Toggle $check 1 $toggle
     $wsh.SendKeys(' ')
-    Require-Toggle $check 0
+    Require-Toggle $check 0 $toggle
     Write-Host 'A real click checked, then Space unchecked the native control'
-    $null=[Windows.Automation.AutomationElement]::FromHandle($install).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
     Tab-To $p $install
     if ((Test-Path $box) -or (Test-Path $arp) -or (Test-Path $marker)) { throw 'Wizard installed before explicit Enter' }
     $wsh.SendKeys('{ENTER}')
@@ -194,7 +205,7 @@ try {
     if ($actual -cne (Get-FileHash $shell).Hash) { throw 'Wrong installed Shell binary' }
     if ($p.HasExited) { throw 'Unchecked wizard auto-launched or disappeared' }
     Start-Sleep -Milliseconds 450
-    $done=Snapshot $p '04-installed-not-launched'
+    $done=Snapshot $p '04-installed-not-launched' $false
     if (@(Get-Process Shell -ErrorAction SilentlyContinue).Count) { throw 'Unchecked wizard launched Shell' }
     [void]$p.CloseMainWindow()
     if (!$p.WaitForExit(6000) -or $p.ExitCode) { throw 'Completed setup did not close normally' }
@@ -206,8 +217,10 @@ try {
         baselineSha=(Get-FileHash $baseline).Hash; baseline=$before
         setupSha=(Get-FileHash $candidate).Hash; shellSha=$actual
         unchecked=$correct; checked=$checked; done=$done; framePreference=$pref; frameBorderReadHresult=$borderRc
-        explicitKeyboardInstall=$true; tabSpacePointerUiaChecked=$true; noAutolaunch=$true; explorerUnchanged=$true
+        explicitKeyboardInstall=$true; tabSpacePointerChecked=$true; noAutolaunch=$true; explorerUnchanged=$true
+        uiaOldToggle=$oldCheck; uiaOldInvoke=$oldInstall; uiaNewToggle=[bool]$toggle; uiaNewInvoke=[bool]$invoke
     } | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $out 'proof.json')
+    if (($oldCheck -and !$toggle) -or ($oldInstall -and !$invoke)) { throw 'Accessibility pattern regression against the released wizard' }
 } finally {
     foreach ($own in $old,$p) {
         if ($own -and !$own.HasExited) { [void]$own.CloseMainWindow(); [void]$own.WaitForExit(6000) }

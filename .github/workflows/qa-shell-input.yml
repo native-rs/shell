@@ -1,0 +1,44 @@
+name: Drive exact built Shell wizard without rebuilding
+on:
+  push:
+    branches: [qa/shell-setup-desktop-input]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  input:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/shell-setup-desktop-input'
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Replay only exact build-only QA artifact in a pristine desktop
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $sha='b6599a6a0f8f6d5b3e29542630436e7c932d57f4'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or (git rev-parse HEAD^) -cne $sha -or ((git diff --name-only $sha HEAD) -join '|') -cne '.github/workflows/qa-shell-input.yml|scripts/smoke-shell-identity.ps1') { throw 'Incorrect QA source' }
+          $art=gh api 'repos/native-rs/shell/actions/artifacts/17006618645' | ConvertFrom-Json
+          $digest='c964d51baee3327b59442a57b301054c90539d2d7d59a473f4f22e2aea18659c'
+          if ($LASTEXITCODE -or $art.expired -or $art.workflow_run.id -ne 49810810601 -or $art.workflow_run.head_sha -ne $sha -or $art.digest -ne "sha256:$digest") { throw 'QA artifact metadata mismatch' }
+          gh api 'repos/native-rs/shell/actions/artifacts/17006618645/zip' > exact.zip
+          if ($LASTEXITCODE -or (Get-FileHash exact.zip).Hash -ine $digest) { throw 'QA archive mismatch' }
+          Expand-Archive -LiteralPath exact.zip -DestinationPath exact
+          $setup='exact/dist/ShellSetup-0.1.0-x64.exe'
+          $shell='exact/target/x86_64-pc-windows-msvc/release/Shell.exe'
+          if ((Get-FileHash $setup).Hash -ine '5d278c11f1bb2d6875c3afe35c5553dbd7911cd10360711c257b036b438753fa' -or (Get-FileHash $shell).Hash -ine 'a9fb089936289560578fd7a75751b7baa56e792d663644270fa9b35d837848be') { throw 'Exact candidate binaries changed' }
+          Invoke-WebRequest 'https://github.com/native-rs/shell/releases/download/v0.1.0/ShellSetup-0.1.0-x64.exe' -OutFile old.exe
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/smoke-shell-identity.ps1 -Baseline old.exe -Candidate $setup -Shell $shell
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content evidence/proof.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: shell-identity-qa-evidence
+          path: evidence/
+          if-no-files-found: warn
