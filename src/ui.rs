@@ -3,6 +3,8 @@ use crate::{
     catalog::{self, Entry},
     platform,
     prefs::{self, Preferences},
+    start_history::History,
+    start_model::{self, CATEGORIES, Category, PIN_COLS, RECENT_VISIBLE},
     supervised::Protocol,
 };
 use gpui::{prelude::*, *};
@@ -13,13 +15,15 @@ use native_ui::{
     },
 };
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 const MARK: &[u8] = include_bytes!("../assets/native-mark.svg");
 const TRIGGER: f32 = 52.;
-const PANEL_W: f32 = 640.;
-const PANEL_H: f32 = 594.;
-const PIN_COLS: usize = 6;
+const PANEL_W: f32 = 830.;
+const PANEL_H: f32 = 854.;
 const ICON_CACHE_SIZE: usize = 64;
 const ICONS_PER_BATCH: usize = 24;
 
@@ -169,6 +173,67 @@ pub fn run_session(supervised: bool) -> std::process::ExitCode {
             .detach();
         });
     if ready.get() && protocol.is_none_or(|p| p.finish().is_ok()) {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
+}
+
+/// Explicit preview hosted in one real GPUI window. Does not create a dock,
+/// start ShellGuard, change Explorer, or alter Windows sign-in.
+pub fn run_start_preview() -> std::process::ExitCode {
+    let ready = std::rc::Rc::new(std::cell::Cell::new(false));
+    let observed = ready.clone();
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            init(Profile::DEFAULT, cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let bounds = cx
+                .primary_display()
+                .map(|display| {
+                    let work = display.visible_bounds();
+                    let width = px(PANEL_W).min((work.size.width - px(16.)).max(px(1.)));
+                    let height = px(PANEL_H).min((work.size.height - px(16.)).max(px(1.)));
+                    Bounds::new(
+                        point(
+                            work.origin.x + (work.size.width - width) / 2.,
+                            work.origin.y + (work.size.height - height) / 2.,
+                        ),
+                        size(width, height),
+                    )
+                })
+                .unwrap_or_else(|| Bounds::centered(None, size(px(PANEL_W), px(PANEL_H)), cx));
+            let mut options = window_options(bounds, cx);
+            options.kind = WindowKind::Normal;
+            options.titlebar = Some(TitlebarOptions {
+                title: Some("native. / Пуск V5".into()),
+                ..Default::default()
+            });
+            let window = cx.open_window(options, |w, cx| {
+                follow_theme(w);
+                cx.new(|cx| StartPanel::new(w, cx))
+            });
+            cx.spawn(async move |cx| match window.await {
+                Ok(handle) => {
+                    observed.set(true);
+                    let _ = cx.update(|app| {
+                        handle.update(app, |p, w, cx| {
+                            w.activate_window();
+                            p.query.update(cx, |input, cx| input.focus(w, cx));
+                        })
+                    });
+                }
+                Err(_) => cx.update(|app| app.quit()),
+            })
+            .detach();
+        });
+    if ready.get() {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::FAILURE
@@ -336,6 +401,8 @@ enum Cmd {
 }
 
 struct Scan {
+    categories: Vec<(Category, Vec<usize>)>,
+    recent_ids: Vec<String>,
     apps: Vec<Entry>,
     prefs_file: Option<std::path::PathBuf>,
     prefs: Preferences,
@@ -353,8 +420,30 @@ impl Scan {
             },
             Err(e) => (None, Preferences::default(), issue(e)),
         };
+        let apps = apps_folder::discover();
+        let mut prefs = prefs;
+        if prefs_file
+            .as_ref()
+            .is_some_and(|p| matches!(p.try_exists(), Ok(false)))
+        {
+            prefs.pins = start_model::suggestions(&apps);
+        }
+        let recent_ids = prefs_file
+            .as_ref()
+            .and_then(|path| History::read(&path.with_file_name("recent.v1.json")).ok())
+            .map(|history| history.ids)
+            .unwrap_or_default();
+        let mut categories: Vec<_> = CATEGORIES.iter().map(|&c| (c, Vec::new())).collect();
+        for (i, app) in apps.iter().enumerate() {
+            let category = Category::from_entry(app);
+            if let Some((_, group)) = categories.iter_mut().find(|(cat, _)| *cat == category) {
+                group.push(i);
+            }
+        }
         Self {
-            apps: apps_folder::discover(),
+            apps,
+            categories,
+            recent_ids,
             prefs_file,
             prefs,
             issue: config_error,
@@ -371,7 +460,18 @@ struct IconKey {
 }
 type CachedIcon = (IconKey, Option<Arc<RenderImage>>);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum View {
+    Home,
+    All,
+    Category(Category),
+}
+
 struct StartPanel {
+    view: View,
+    recent_expanded: bool,
+    hub_open: bool,
+    tile_focus: HashMap<(&'static str, usize), FocusHandle>,
     data: Option<Scan>,
     query: Entity<InputState>,
     query_text: String,
@@ -418,6 +518,10 @@ impl StartPanel {
         );
         query.update(cx, |input, cx| input.focus(w, cx));
         Self {
+            view: View::Home,
+            recent_expanded: false,
+            hub_open: false,
+            tile_focus: HashMap::new(),
             data: None,
             query,
             query_text: String::new(),
@@ -444,26 +548,54 @@ impl StartPanel {
         self.matches = self
             .data
             .as_ref()
-            .map(|d| catalog::matching(&d.apps, &self.query_text))
+            .map(|d| {
+                if self.query_text.trim().is_empty()
+                    && let View::Category(category) = self.view
+                {
+                    return d
+                        .categories
+                        .iter()
+                        .find(|(c, _)| *c == category)
+                        .map(|(_, ids)| ids.clone())
+                        .unwrap_or_default();
+                }
+                catalog::matching(&d.apps, &self.query_text)
+            })
             .unwrap_or_default();
         self.selection =
             (!self.matches.is_empty() && !self.query_text.trim().is_empty()).then_some(0);
         self.scroll = UniformListScrollHandle::new();
     }
 
-    fn pinned(&self) -> Vec<usize> {
-        let Some(data) = &self.data else {
-            return Vec::new();
-        };
-        let mut pins = Vec::new();
-        for id in &data.prefs.pins {
-            if let Some(i) = data.apps.iter().position(|a| a.matches_pin(id))
-                && !pins.contains(&i)
-            {
-                pins.push(i);
-            }
+    fn set_view(&mut self, view: View, w: &mut Window, cx: &mut Context<Self>) {
+        self.view = view;
+        self.filter();
+        if view != View::Home && !self.matches.is_empty() {
+            self.selection = Some(0);
+            self.list_focus.focus(w, cx);
+        } else {
+            self.query.update(cx, |f, cx| f.focus(w, cx));
         }
-        pins
+        cx.notify();
+    }
+
+    fn pinned(&self) -> Vec<usize> {
+        self.data
+            .as_ref()
+            .map(|d| start_model::indices_for_ids(&d.apps, &d.prefs.pins))
+            .unwrap_or_default()
+    }
+
+    fn recent(&self) -> Vec<usize> {
+        let mut result = self
+            .data
+            .as_ref()
+            .map(|d| start_model::indices_for_ids(&d.apps, &d.recent_ids))
+            .unwrap_or_default();
+        if !self.recent_expanded {
+            result.truncate(RECENT_VISIBLE);
+        }
+        result
     }
 
     fn icon_size(w: &Window) -> i32 {
@@ -559,6 +691,10 @@ impl StartPanel {
             Cmd::Launch(i) => d.apps.get(i).map(|a| a.target.clone()),
             _ => None,
         };
+        let recent_id = match cmd {
+            Cmd::Launch(i) => d.apps.get(i).map(|app| app.id.clone()),
+            _ => None,
+        };
         match cmd {
             Cmd::Pin(i) => {
                 let Some(entry) = d.apps.get(i) else { return };
@@ -583,8 +719,11 @@ impl StartPanel {
             use std::io;
             match cmd {
                 Cmd::Launch(_) => {
-                    apps_folder::launch(target.as_ref().ok_or(io::ErrorKind::NotFound)?)
-                        .map(|_| None)
+                    apps_folder::launch(target.as_ref().ok_or(io::ErrorKind::NotFound)?)?;
+                    if let (Some(store), Some(id)) = (store, recent_id) {
+                        let _ = History::record(&store.with_file_name("recent.v1.json"), &id);
+                    }
+                    Ok(None)
                 }
                 Cmd::Home => platform::open_home(settings.use_path).map(|_| None),
                 Cmd::Hub => platform::launch_hub().map(|_| None),
@@ -627,6 +766,11 @@ impl StartPanel {
                 self.query_text.clear();
                 self.filter();
                 cx.notify();
+            } else if self.hub_open {
+                self.hub_open = false;
+                cx.notify();
+            } else if self.view != View::Home {
+                self.set_view(View::Home, w, cx);
             } else {
                 w.remove_window();
             }
@@ -638,13 +782,26 @@ impl StartPanel {
                 w.focus_next(cx)
             }
             cx.stop_propagation();
+        } else if modifiers.alt && k == "a" && self.query_text.trim().is_empty() {
+            let view = if self.view == View::Home {
+                View::All
+            } else {
+                View::Home
+            };
+            self.set_view(view, w, cx);
+            cx.stop_propagation();
+        } else if modifiers.alt && k == "h" && self.data.as_ref().is_some_and(|d| d.hub_available) {
+            self.hub_open = !self.hub_open;
+            cx.notify();
+            cx.stop_propagation();
         } else if modifiers.control && k == "f" {
             self.query.update(cx, |field, cx| {
                 field.focus(w, cx);
                 field.select_all(w, cx);
             });
             cx.stop_propagation();
-        } else if (self.query.read(cx).is_focused(w) || self.list_focus.is_focused(w))
+        } else if (self.view != View::Home || !self.query_text.trim().is_empty())
+            && (self.query.read(cx).is_focused(w) || self.list_focus.is_focused(w))
             && matches!(k, "up" | "down" | "home" | "end")
             && !self.matches.is_empty()
         {
@@ -784,42 +941,54 @@ impl StartPanel {
             .collect()
     }
 
-    fn pins(&self, pixels: i32, cx: &Context<Self>) -> Div {
+    fn tile_focus(&mut self, kind: &'static str, index: usize, cx: &Context<Self>) -> FocusHandle {
+        self.tile_focus
+            .entry((kind, index))
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    fn pins(&mut self, pixels: i32, w: &Window, cx: &Context<Self>) -> Div {
         let c = NativeTheme::get(cx).tokens.colors;
-        let mut grid = stack().w_full().gap(px(2.));
         let pins = self.pinned();
-        if let Some(data) = &self.data {
-            for entries in pins.chunks(PIN_COLS) {
-                let mut line = row().w_full().h(px(67.));
-                for &i in entries {
-                    let app = &data.apps[i];
-                    line = line.child(
-                        stack()
-                            .w(relative(1.0 / PIN_COLS as f32))
-                            .h_full()
-                            .items_center()
-                            .justify_center()
-                            .id(("pinned-app", i))
-                            .rounded(px(6.))
-                            .gap(px(6.))
-                            .px(px(4.))
-                            .cursor_pointer()
-                            .hover(move |d| d.bg(gpui_rgb(c.hover)))
-                            .child(self.app_icon(app, 30., pixels, c.ink, cx))
-                            .child(
-                                div()
-                                    .max_w_full()
-                                    .text_size(px(11.))
-                                    .truncate()
-                                    .child(app.name.clone()),
-                            )
-                            .on_click(
-                                cx.listener(move |this, _, w, cx| this.act(Cmd::Launch(i), w, cx)),
-                            ),
-                    );
-                }
-                grid = grid.child(line);
+        let mut grid = stack().w_full().gap(px(2.));
+        for entries in pins.chunks(PIN_COLS) {
+            let mut line = row().w_full().h(px(73.));
+            for &i in entries {
+                let app = self.data.as_ref().unwrap().apps[i].clone();
+                let focus = self.tile_focus("pinned", i, cx);
+                let focused = focus.is_focused(w);
+                let tile = stack()
+                    .w(relative(1. / PIN_COLS as f32))
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .gap(px(6.))
+                    .px(px(4.))
+                    .when(focused, |d| d.border_1().border_color(gpui_rgb(c.focus)))
+                    .id(("pinned-app", i))
+                    .track_focus(&focus)
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(gpui_rgb(c.hover)))
+                    .child(self.app_icon(&app, 32., pixels, c.ink, cx))
+                    .child(
+                        div()
+                            .max_w_full()
+                            .text_size(px(12.))
+                            .truncate()
+                            .child(app.name),
+                    )
+                    .on_key_down(cx.listener(move |this, e: &KeyDownEvent, w, cx| {
+                        if !e.is_held && matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                            this.act(Cmd::Launch(i), w, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, w, cx| this.act(Cmd::Launch(i), w, cx)));
+                line = line.child(tile);
             }
+            grid = grid.child(line);
         }
         if pins.is_empty() {
             grid = grid.child(
@@ -827,34 +996,295 @@ impl StartPanel {
                     .py(px(8.))
                     .text_size(px(12.))
                     .text_color(gpui_rgb(c.muted))
-                    .child("Чтобы закрепить приложение, нажмите значок справа от его названия."),
+                    .child("Нет закреплений. Значок булавки есть в списке приложений."),
             );
         }
         stack()
-            .px(px(24.))
-            .pt(px(14.))
-            .pb(px(10.))
-            .flex_shrink_0()
-            .child(Self::title("Закреплено", 15.))
+            .pt(px(16.))
+            .pb(px(14.))
+            .gap(px(8.))
+            .child(Self::title("Закреплено", 14.))
             .child(grid)
+    }
+
+    fn recommendations(&mut self, pixels: i32, w: &Window, cx: &Context<Self>) -> Div {
+        let c = NativeTheme::get(cx).tokens.colors;
+        let ids = self.recent();
+        let has_more = self.data.as_ref().is_some_and(|d| {
+            start_model::indices_for_ids(&d.apps, &d.recent_ids).len() > RECENT_VISIBLE
+        });
+        let mut header = row()
+            .justify_between()
+            .child(Self::title("Рекомендуем", 14.));
+        if has_more {
+            header = header.child(
+                Button::new(
+                    "expand-recommended",
+                    if self.recent_expanded {
+                        "Свернуть"
+                    } else {
+                        "Показать все"
+                    },
+                )
+                .kind(ButtonKind::Toolbar)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.recent_expanded = !this.recent_expanded;
+                    cx.notify();
+                })),
+            );
+        }
+        let mut content = stack().gap(px(2.));
+        if ids.is_empty() {
+            content = content.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(gpui_rgb(c.muted))
+                    .py(px(9.))
+                    .child("После запуска из «Пуска» приложение появится здесь."),
+            );
+        }
+        for chunk in ids.chunks(3) {
+            let mut line = row().w_full().h(px(52.)).gap(px(6.));
+            for &i in chunk {
+                let app = self.data.as_ref().unwrap().apps[i].clone();
+                let focus = self.tile_focus("recent", i, cx);
+                let tile = row()
+                    .w(relative(0.32))
+                    .h_full()
+                    .gap(px(9.))
+                    .rounded(px(6.))
+                    .px(px(4.))
+                    .when(focus.is_focused(w), |d| {
+                        d.border_1().border_color(gpui_rgb(c.focus))
+                    })
+                    .id(("recent-app", i))
+                    .track_focus(&focus)
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(gpui_rgb(c.hover)))
+                    .child(self.app_icon(&app, 27., pixels, c.ink, cx))
+                    .child(
+                        stack()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(app.name))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(gpui_rgb(c.muted))
+                                    .truncate()
+                                    .child("Запущено из Shell"),
+                            ),
+                    )
+                    .on_key_down(cx.listener(move |this, e: &KeyDownEvent, w, cx| {
+                        if !e.is_held && matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                            this.act(Cmd::Launch(i), w, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, w, cx| this.act(Cmd::Launch(i), w, cx)));
+                line = line.child(tile);
+            }
+            content = content.child(line);
+        }
+        stack()
+            .pt(px(13.))
+            .pb(px(16.))
+            .gap(px(7.))
+            .border_t_1()
+            .border_color(gpui_rgb(c.rule))
+            .child(header)
+            .child(content)
+    }
+
+    fn all_categories(&mut self, pixels: i32, w: &Window, cx: &Context<Self>) -> Div {
+        let c = NativeTheme::get(cx).tokens.colors;
+        let groups: Vec<_> = self
+            .data
+            .as_ref()
+            .unwrap()
+            .categories
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, items))| !items.is_empty())
+            .map(|(i, (cat, items))| {
+                (
+                    i,
+                    *cat,
+                    items.len(),
+                    items.iter().take(4).copied().collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let mut section = stack()
+            .pt(px(12.))
+            .pb(px(14.))
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(gpui_rgb(c.rule))
+            .child(
+                row()
+                    .justify_between()
+                    .child(Self::title("Все", 14.))
+                    .child(
+                        Button::new("switch-list", "Вид: Категории  ·  Список")
+                            .kind(ButtonKind::Toolbar)
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.set_view(View::All, w, cx)),
+                            ),
+                    ),
+            );
+        if groups.is_empty() {
+            section = section.child(
+                div()
+                    .text_color(gpui_rgb(c.muted))
+                    .py(px(9.))
+                    .child("Приложения Windows не найдены."),
+            );
+        }
+        let columns = if w.viewport_size().width < px(595.) {
+            2
+        } else {
+            4
+        };
+        for group in groups.chunks(columns) {
+            let mut line = row().items_start().gap(px(12.)).w_full();
+            for (index, cat, count, icons) in group {
+                let cat = *cat;
+                let focus = self.tile_focus("category", *index, cx);
+                let mut plate = stack()
+                    .h(px(132.))
+                    .w_full()
+                    .gap(px(2.))
+                    .justify_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(gpui_rgb(if focus.is_focused(w) { c.focus } else { c.rule }))
+                    .bg(gpui_rgb(c.raised));
+                for icon_row in icons.chunks(2) {
+                    let mut line = row().w_full().h(px(48.)).gap(px(4.)).justify_center();
+                    for &app in icon_row {
+                        let data = &self.data.as_ref().unwrap().apps[app];
+                        line = line.child(
+                            row()
+                                .w(relative(0.42))
+                                .justify_center()
+                                .child(self.app_icon(data, 25., pixels, c.ink, cx)),
+                        );
+                    }
+                    plate = plate.child(line);
+                }
+                line = line.child(
+                    stack()
+                        .w(relative(if columns == 4 { 0.236 } else { 0.485 }))
+                        .min_w_0()
+                        .gap(px(7.))
+                        .id(("all-category", *index))
+                        .track_focus(&focus)
+                        .cursor_pointer()
+                        .child(plate)
+                        .child(
+                            stack()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .text_size(px(12.))
+                                        .truncate()
+                                        .child(cat.title()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(gpui_rgb(c.muted))
+                                        .child(count.to_string()),
+                                ),
+                        )
+                        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, w, cx| {
+                            if !e.is_held && matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                                this.set_view(View::Category(cat), w, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.set_view(View::Category(cat), w, cx)
+                        })),
+                );
+            }
+            section = section.child(line);
+        }
+        section
+    }
+
+    fn hub_sheet(&self, cx: &Context<Self>) -> Div {
+        let c = NativeTheme::get(cx).tokens.colors;
+        stack()
+            .absolute()
+            .top(px(61.))
+            .right(px(24.))
+            .w(px(250.))
+            .rounded(px(8.))
+            .bg(gpui_rgb(c.raised))
+            .border_1()
+            .border_color(gpui_rgb(c.rule))
+            .gap(px(7.))
+            .p(px(12.))
+            .child(
+                row()
+                    .justify_between()
+                    .child(Self::title("Hub", 15.))
+                    .child(
+                        IconButton::new("close-hub-side", Icon::Dismiss, "Скрыть панель Hub")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.hub_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(gpui_rgb(c.muted))
+                    .child("Установлен на этом ПК"),
+            )
+            .child(self.action(
+                "open-hub-local",
+                "Открыть Hub",
+                Icon::ArrowRight,
+                Cmd::Hub,
+                cx,
+            ))
     }
 }
 
 impl Render for StartPanel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let search_active = !self.query_text.trim().is_empty();
-        if !search_active {
-            self.request_icons(self.pinned(), w, cx);
+        let searching = !self.query_text.trim().is_empty();
+        let home = !searching && self.view == View::Home;
+        let loaded = self.data.is_some();
+        let hub = self.data.as_ref().is_some_and(|d| d.hub_available);
+        if home && loaded {
+            let mut ids = self.pinned();
+            ids.extend(self.recent());
+            ids.extend(
+                self.data
+                    .as_ref()
+                    .unwrap()
+                    .categories
+                    .iter()
+                    .flat_map(|(_, items)| items.iter().take(4).copied()),
+            );
+            self.request_icons(ids, w, cx);
         }
-        let pixels = Self::icon_size(w);
         let theme = NativeTheme::get(cx);
         let c = theme.tokens.colors;
-        let d = self.data.as_ref();
-        let mut header = row()
-            .pt(px(18.))
-            .pb(px(3.))
-            .px(px(20.))
-            .gap(px(10.))
+        let pixels = Self::icon_size(w);
+        let narrow = w.viewport_size().width < px(520.);
+        let gutter = px(if narrow { 16. } else { 32. });
+        let header = row()
+            .gap(px(8.))
+            .px(gutter)
+            .pt(px(14.))
+            .pb(px(10.))
             .flex_shrink_0()
             .child(
                 div().flex_1().min_w_0().child(
@@ -862,98 +1292,108 @@ impl Render for StartPanel {
                         .icon(Icon::Search)
                         .clearable("Очистить поиск"),
                 ),
+            )
+            .when(hub, |h| {
+                h.child(
+                    IconButton::new("hub-panel", Icon::AppsAddIn, "Панель Hub")
+                        .selected(self.hub_open)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.hub_open = !this.hub_open;
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                IconButton::new("close-start", Icon::Dismiss, "Закрыть «Пуск»")
+                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Close, w, cx))),
             );
-        if d.is_some_and(|d| d.hub_available) {
-            header = header.child(
-                IconButton::new("hub", Icon::Home, "Открыть Hub")
-                    .disabled(self.doing)
-                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Hub, w, cx))),
-            );
-        }
-        header = header.child(
-            IconButton::new("close-start", Icon::Dismiss, "Закрыть «Пуск»")
-                .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Close, w, cx))),
-        );
-        let mut body = stack()
-            .flex_1()
-            .min_h_0()
-            .when(!search_active && d.is_some(), |b| {
-                b.child(self.pins(pixels, cx))
-            });
-        body = body.child(
-            row()
-                .h(px(35.))
-                .px(px(24.))
+        let body = if home && loaded {
+            stack()
+                .flex_1()
+                .min_h_0()
+                .px(gutter)
+                .id("start-v5-home")
+                .overflow_y_scroll()
+                .child(self.pins(pixels, w, cx))
+                .child(self.recommendations(pixels, w, cx))
+                .child(self.all_categories(pixels, w, cx))
+                .into_any_element()
+        } else {
+            let mut head = row()
+                .h(px(39.))
+                .gap(px(8.))
+                .px(gutter)
                 .flex_shrink_0()
-                .border_t_1()
-                .border_color(gpui_rgb(c.rule))
                 .justify_between()
                 .child(Self::title(
-                    if search_active {
+                    if searching {
                         "Результаты"
                     } else {
-                        "Все приложения"
+                        match self.view {
+                            View::Category(cat) => cat.title(),
+                            _ => "Все приложения",
+                        }
                     },
-                    15.,
-                ))
-                .when(d.is_some(), |b| {
-                    b.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(gpui_rgb(c.muted))
-                            .child(self.matches.len().to_string()),
-                    )
-                }),
-        );
-        if d.is_none() || self.matches.is_empty() {
-            body = body.child(
-                row()
-                    .flex_1()
-                    .px(px(24.))
-                    .items_start()
-                    .pt(px(14.))
-                    .text_color(gpui_rgb(c.muted))
-                    .child(if d.is_none() {
-                        "Ищем приложения Windows…"
-                    } else if search_active {
-                        "Ничего не найдено"
-                    } else {
-                        "Установленные приложения не найдены"
-                    }),
-            );
-        } else {
-            body = body.child(
-                stack()
-                    .flex_1()
-                    .min_h_0()
-                    .mx(px(16.))
-                    .track_focus(&self.list_focus)
-                    .child(
-                        uniform_list(
-                            "shell-apps",
-                            self.matches.len(),
-                            cx.processor(|this, range, w, cx| this.rows(range, w, cx)),
-                        )
-                        .w_full()
+                    14.,
+                ));
+            if !home && !searching {
+                head = head.child(
+                    Button::new("back-categories", "Все категории")
+                        .kind(ButtonKind::Toolbar)
+                        .on_click(cx.listener(|this, _, w, cx| this.set_view(View::Home, w, cx))),
+                );
+            }
+            let mut body = stack().flex_1().min_h_0().child(head);
+            if !loaded || self.matches.is_empty() {
+                body = body.child(
+                    div()
+                        .px(gutter)
+                        .py(px(12.))
+                        .text_color(gpui_rgb(c.muted))
+                        .child(if !loaded {
+                            "Ищем приложения Windows…"
+                        } else if searching {
+                            "Ничего не найдено"
+                        } else {
+                            "Приложения Windows не найдены"
+                        }),
+                );
+            } else {
+                body = body.child(
+                    stack()
+                        .mx(gutter)
                         .flex_1()
-                        .track_scroll(&self.scroll),
-                    ),
-            );
-        }
+                        .min_h_0()
+                        .track_focus(&self.list_focus)
+                        .child(
+                            uniform_list(
+                                "shell-apps",
+                                self.matches.len(),
+                                cx.processor(|this, range, w, cx| this.rows(range, w, cx)),
+                            )
+                            .w_full()
+                            .flex_1()
+                            .track_scroll(&self.scroll),
+                        ),
+                );
+            }
+            body.into_any_element()
+        };
+        let d = self.data.as_ref();
         let footer = row()
-            .h(px(44.))
+            .h(px(55.))
             .flex_shrink_0()
-            .px(px(17.))
-            .gap(px(4.))
+            .px(gutter)
+            .gap(px(5.))
             .border_t_1()
             .border_color(gpui_rgb(c.rule))
             .bg(gpui_rgb(c.canvas))
-            .when(d.is_some(), |b| {
-                b.child(self.action("documents", "Документы", Icon::FolderOpen, Cmd::Home, cx))
+            .when(loaded, |f| {
+                f.child(self.action("documents", "Документы", Icon::FolderOpen, Cmd::Home, cx))
             })
             .when(
                 d.is_some_and(|d| d.path_available || d.prefs.use_path),
-                |b| {
+                |f| {
                     let label = if d.is_some_and(|d| d.path_available && d.prefs.use_path) {
                         "Вернуть Проводник"
                     } else if d.is_some_and(|d| d.prefs.use_path) {
@@ -961,7 +1401,7 @@ impl Render for StartPanel {
                     } else {
                         "Открывать в Path"
                     };
-                    b.child(self.action(
+                    f.child(self.action(
                         "folder-provider",
                         label,
                         Icon::ArrowSwap,
@@ -974,9 +1414,10 @@ impl Render for StartPanel {
             .child(self.action("exit-shell", "Выход из Shell", Icon::Dismiss, Cmd::Quit, cx));
         stack()
             .size_full()
+            .relative()
             .rounded(px(8.))
             .border_1()
-            .border_color(gpui_rgb(c.edge))
+            .border_color(gpui_rgb(c.rule))
             .bg(gpui_rgb(c.paper))
             .text_color(gpui_rgb(c.ink))
             .text_size(px(13.))
@@ -989,7 +1430,7 @@ impl Render for StartPanel {
             .when_some(self.issue.as_ref(), |el, issue| {
                 el.child(
                     div()
-                        .px(px(24.))
+                        .px(gutter)
                         .py(px(5.))
                         .text_size(px(12.))
                         .text_color(gpui_rgb(c.danger))
@@ -997,5 +1438,6 @@ impl Render for StartPanel {
                 )
             })
             .child(footer)
+            .when(self.hub_open && hub, |el| el.child(self.hub_sheet(cx)))
     }
 }

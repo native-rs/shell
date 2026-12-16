@@ -10,6 +10,10 @@ mod platform;
 mod prefs;
 #[cfg(windows)]
 mod session_control;
+#[cfg(any(windows, test))]
+mod start_history;
+#[cfg(any(windows, test))]
+mod start_model;
 #[cfg(windows)]
 mod supervised;
 #[cfg(any(windows, test))]
@@ -45,7 +49,12 @@ fn main() -> std::process::ExitCode {
     let mode = arg.as_deref().unwrap_or("--enable");
     let supervised = mode == "--supervised-session-preview";
     let session = supervised || matches!(mode, "--session-preview" | "--enable");
-    if !session && !matches!(mode, "--running-windows-preview" | "--launcher-only") {
+    if !session
+        && !matches!(
+            mode,
+            "--running-windows-preview" | "--launcher-only" | "--start-v5-preview"
+        )
+    {
         return std::process::ExitCode::from(session_control::command(mode).unwrap_or(1));
     }
     let raw = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
@@ -63,6 +72,9 @@ fn main() -> std::process::ExitCode {
     }
     if session {
         return ui::run_session(supervised);
+    }
+    if mode == "--start-v5-preview" {
+        return ui::run_start_preview();
     }
     if mode == "--running-windows-preview" {
         if let Err(error) = taskbar_win::show_preview() {
