@@ -158,19 +158,24 @@ try {
     $border=0
     $cornerRc=[ShellSetupQa]::DwmGetWindowAttribute($h,33,[ref]$pref,4)
     $borderRc=[ShellSetupQa]::DwmGetWindowAttribute($h,34,[ref]$border,4)
-    if ($cornerRc -ne 0 -or $pref -ne 2 -or $borderRc -ne 0 -or $border -ne -2) {
-        throw "Shared Path DWM preferences mismatched: corner=$pref HRESULT=$cornerRc, border=$border HRESULT=$borderRc"
+    if ($cornerRc -ne 0 -or $pref -ne 2) {
+        throw "Shared Path DWM corner preference mismatched: corner=$pref HRESULT=$cornerRc"
     }
+    # Microsoft documents DWMWA_BORDER_COLOR for DwmSetWindowAttribute only.
+    # A rejected read here says nothing about whether Windows painted a border.
+    Write-Host "Corner round preference confirmed; optional border read HRESULT=$borderRc"
     $check=[ShellSetupQa]::GetDlgItem($h,101)
     $install=[ShellSetupQa]::GetDlgItem($h,1)
     Require-Toggle $check 0
     Tab-To $p $check
     $wsh.SendKeys(' ')
     Require-Toggle $check 1
+    Write-Host 'Tab and Space changed the real accessible checkbox'
     $checked=Snapshot $p '03-desktop-checked-focused'
     $uia=[Windows.Automation.AutomationElement]::FromHandle($check)
     $uia.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
     Require-Toggle $check 0
+    Write-Host 'UIA TogglePattern unchecked the same native control'
     $cr=[ShellSetupQa+Rect]::new()
     if (![ShellSetupQa]::GetWindowRect($check,[ref]$cr) -or [ShellSetupQa]::GetForegroundWindow() -ne $h) { throw 'Cannot click owned checkbox' }
     [void][ShellSetupQa]::SetCursorPos(($cr.L+8),([int](($cr.T+$cr.B)/2)))
@@ -179,6 +184,7 @@ try {
     Require-Toggle $check 1
     $wsh.SendKeys(' ')
     Require-Toggle $check 0
+    Write-Host 'A real click checked, then Space unchecked the native control'
     $null=[Windows.Automation.AutomationElement]::FromHandle($install).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
     Tab-To $p $install
     if ((Test-Path $box) -or (Test-Path $arp) -or (Test-Path $marker)) { throw 'Wizard installed before explicit Enter' }
@@ -199,7 +205,7 @@ try {
     @{
         baselineSha=(Get-FileHash $baseline).Hash; baseline=$before
         setupSha=(Get-FileHash $candidate).Hash; shellSha=$actual
-        unchecked=$correct; checked=$checked; done=$done; framePreference=$pref; frameBorder=$border
+        unchecked=$correct; checked=$checked; done=$done; framePreference=$pref; frameBorderReadHresult=$borderRc
         explicitKeyboardInstall=$true; tabSpacePointerUiaChecked=$true; noAutolaunch=$true; explorerUnchanged=$true
     } | ConvertTo-Json -Depth 6 | Set-Content (Join-Path $out 'proof.json')
 } finally {
