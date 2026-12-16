@@ -28,7 +28,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted Windows fixtures only' }
           if ((git -C .native-sdk rev-parse HEAD) -cne $env:SDK) { throw 'Unexpected SDK' }
-          git -C .native-sdk apply "$pwd/installer/only-own-session.patch"
+          git -C .native-sdk apply --ignore-space-change "$pwd/installer/only-own-session.patch"
           if ($LASTEXITCODE) { throw 'Missing setup restriction' }
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
