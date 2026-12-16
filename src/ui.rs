@@ -3,6 +3,7 @@ use crate::{
     catalog::{self, Entry},
     platform,
     prefs::{self, Preferences},
+    supervised::Protocol,
 };
 use gpui::{prelude::*, *};
 use native_ui::{
@@ -45,6 +46,133 @@ fn window_options(bounds: Bounds<Pixels>, cx: &App) -> WindowOptions {
 fn follow_theme(w: &mut Window) {
     w.observe_window_appearance(|w, cx| NativeTheme::system_changed(w.appearance(), cx))
         .detach();
+}
+
+/// One message pump, one visible taskbar and one lazily opened Start panel.
+/// No Explorer replacement, sign-in or system hotkey registration.
+pub fn run_session(supervised: bool) -> std::process::ExitCode {
+    let protocol = if supervised {
+        match Protocol::connect() {
+            Ok(protocol) => Some(protocol),
+            Err(error) => {
+                eprintln!("Не удалось открыть канал ShellGuard: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    let (_event, stop) = if !supervised {
+        match crate::session_control::listen() {
+            Ok((event, rx)) => (Some(event), Some(rx)),
+            Err(_) => return std::process::ExitCode::FAILURE,
+        }
+    } else {
+        (None, None)
+    };
+    let session_protocol = protocol.clone();
+    let ready = std::rc::Rc::new(std::cell::Cell::new(false));
+    let observed = ready.clone();
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            init(Profile::DEFAULT, cx);
+            let (tx, rx) = async_channel::bounded(1);
+            if let Some(protocol) = session_protocol.as_ref() {
+                cx.set_global(protocol.clone());
+            }
+            let mut bar = match crate::taskbar_win::open_bar(Some(tx), session_protocol) {
+                Ok(bar) => Some(bar),
+                Err(error) => {
+                    eprintln!("Не удалось открыть сеанс Shell: {error}");
+                    cx.quit();
+                    return;
+                }
+            };
+            let healthy = observed.clone();
+            healthy.set(true);
+            if let Some(rx) = stop {
+                cx.spawn(async move |cx| {
+                    if rx.recv().await.is_ok() {
+                        cx.update(|app| app.quit());
+                    }
+                })
+                .detach();
+            }
+            cx.on_app_quit(move |_| {
+                if bar.as_ref().is_some_and(|b| b.unhealthy()) {
+                    observed.set(false);
+                }
+                drop(bar.take());
+                std::future::ready(())
+            })
+            .detach();
+            cx.spawn(async move |cx| {
+                let mut start: Option<WindowHandle<StartPanel>> = None;
+                while rx.recv().await.is_ok() {
+                    if let Some(handle) = start.take()
+                        && cx
+                            .update(|app| handle.update(app, |_, w, _| w.remove_window()))
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    let options = cx.update(|app| {
+                        let work = app.primary_display()?.visible_bounds();
+                        let width = px(PANEL_W).min(work.size.width);
+                        let height = px(PANEL_H).min(work.size.height - px(58.));
+                        if width < px(320.) || height < px(260.) {
+                            return None;
+                        }
+                        Some(window_options(
+                            Bounds::new(
+                                point(
+                                    work.origin.x + (work.size.width - width) / 2.,
+                                    work.origin.y + work.size.height - px(58.) - height,
+                                ),
+                                size(width, height),
+                            ),
+                            app,
+                        ))
+                    });
+                    let Some(options) = options else {
+                        eprintln!("Недостаточно места для открытия «Пуска»");
+                        healthy.set(false);
+                        cx.update(|app| app.quit());
+                        break;
+                    };
+                    match cx
+                        .open_window(options, |w, cx| {
+                            follow_theme(w);
+                            cx.new(|cx| StartPanel::new(w, cx))
+                        })
+                        .await
+                    {
+                        Ok(handle) => {
+                            let _ = cx.update(|app| {
+                                handle.update(app, |panel, w, cx| {
+                                    w.activate_window();
+                                    panel.query.update(cx, |input, cx| input.focus(w, cx));
+                                })
+                            });
+                            start = Some(handle);
+                        }
+                        Err(error) => {
+                            eprintln!("Не удалось открыть «Пуск»: {error:#}");
+                            healthy.set(false);
+                            cx.update(|app| app.quit());
+                            break;
+                        }
+                    }
+                }
+            })
+            .detach();
+        });
+    if ready.get() && protocol.is_none_or(|p| p.finish().is_ok()) {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
 }
 
 pub fn run() {
@@ -412,6 +540,9 @@ impl StartPanel {
                 return;
             }
             Cmd::Quit => {
+                if let Some(protocol) = cx.try_global::<Protocol>() {
+                    protocol.request_quit();
+                }
                 cx.quit();
                 return;
             }

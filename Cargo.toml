@@ -20,6 +20,7 @@ serde_json = "1"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
+async-channel = "2.5"
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 native-ui = { path = "vendor/native-ui", features = ["gpui"] }
@@ -31,6 +32,8 @@ windows = { version = "0.62", features = [
 ] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
-  "Win32_System_Com", "Win32_System_SystemInformation", "Win32_System_Registry",
+  "Win32_System_Com", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_System_Registry",
   "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem",
+  "Win32_System_LibraryLoader", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
+  "Win32_UI_Controls", "Win32_UI_HiDpi",
 ] }

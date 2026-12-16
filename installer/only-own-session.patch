@@ -1,0 +1,55 @@
+--- a/crates/native-setup/src/install.rs
++++ b/crates/native-setup/src/install.rs
+@@ -130,6 +130,10 @@
+     std::fs::create_dir_all(folder).map_err(disk)?;
+     let earlier = previous(folder, &manifest.id)
+         .map_err(|other| format!("В этой папке уже установлен {other}. Выбери другую папку."))?;
++    // Shell never adopts an unrelated folder or sweeps running programs.
++    if earlier.id.is_empty() && std::fs::read_dir(folder).map_err(disk)?.next().is_some() {
++        return Err("Для Shell нужна пустая папка.".into());
++    }
+     let staging = folder.join(STAGING);
+     let _ = std::fs::remove_dir_all(&staging);
+     progress(Step::Copying(0.));
+@@ -143,15 +147,18 @@
+         })?;
+
+     progress(Step::Closing);
+-    let was_running = match win::close_programs(folder, manifest.patient || earlier.patient) {
+-        Ok(closed) => !closed.is_empty(),
+-        Err(_) => {
++    // Keep an active session intact rather than sending WM_CLOSE to a
++    // directory. The caller must switch off Shell before installing over it.
++    if !earlier.id.is_empty() {
++        use std::os::windows::fs::OpenOptionsExt;
++        let exe = folder.join(&manifest.exe);
++        if exe.exists() && std::fs::OpenOptions::new().read(true).write(true)
++            .share_mode(0).open(exe).is_err() {
+             let _ = std::fs::remove_dir_all(&staging);
+-            return Err(format!(
+-                "{name} ещё не закончил работу. Дождись её окончания и повтори установку."
+-            ));
+-        }
+-    };
++            return Err("Отключи Shell перед обновлением.".into());
++        }
++    }
++    let was_running = false;
+
+     progress(Step::Replacing);
+     // Windows folders ignore case, and a file of the earlier version may now be a folder
+@@ -312,12 +319,8 @@
+ ) -> Result<(), String> {
+     let exe = folder.join(relative(&manifest.exe).unwrap_or_default());
+     progress(Step::Closing);
+-    if win::close_programs(folder, manifest.patient).is_err() {
+-        return Err(format!(
+-            "{} ещё не закончил работу. Дождись её окончания и повтори удаление.",
+-            manifest.name
+-        ));
+-    }
++    // --native-unregister uses only this Shell instance's cooperative
++    // event. Never enumerate or close neighbouring processes.
+     // The main program is still available to restore its OS integrations. Treat that
+     // hook as a prerequisite, before any best-effort undo or SDK-owned removal.
+     if !manifest.unregister.is_empty() {
