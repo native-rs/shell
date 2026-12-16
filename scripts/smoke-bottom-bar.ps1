@@ -2,12 +2,17 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [Parameter(Mandatory)][string]$Output,
     [switch]$Session,
+    [string]$PackageLauncher,
     [string]$GuardExe,
     [string]$FallbackFixture
 )
 $ErrorActionPreference = 'Stop'
 $supervised = $GuardExe -or $FallbackFixture
-$guardBranch = $env:GITHUB_REF -ceq 'refs/heads/qa/supervised-session-ui'
+$kitBranch = $env:GITHUB_REF -ceq 'refs/heads/qa/windows-11-preview-kit'
+$guardBranch = $kitBranch -or $env:GITHUB_REF -ceq 'refs/heads/qa/supervised-session-ui'
+if ($PackageLauncher -and (!$kitBranch -or !$Session -or $supervised)) {
+    throw 'Only the packaged side-by-side smoke may launch through the distributed cmd.'
+}
 if ($supervised -and (!$Session -or !$GuardExe -or !$FallbackFixture -or !$guardBranch)) {
     throw 'Supervised test needs both fixture binaries and the exact hosted QA branch.'
 }
@@ -236,11 +241,12 @@ $fixture=$null
 $otherFixture=$null
 $preview=$null
 $monitor=$null
+$entry=$null
 $journal=$null
 $fallbackLog=$null
 $hwnd=[IntPtr]::Zero
-function Owned-GuardChild([Diagnostics.Process]$Guard) {
-    $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Guard.Id) AND Name='Shell.exe'" |
+function Owned-PreviewChild([Diagnostics.Process]$Parent) {
+    $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Parent.Id) AND Name='Shell.exe'" |
         Where-Object {
             $path = $_.ExecutablePath
             if ($path -and $path.StartsWith('\\?\')) { $path = $path.Substring(4) }
@@ -297,9 +303,22 @@ try {
             -RedirectStandardOutput (Join-Path $out 'guard-outcome.json')
         $preview=Wait-For 'exactly one explicitly owned Shell child' {
             if ($monitor.HasExited) { throw "Watchdog exited before showing Shell ($($monitor.ExitCode))" }
-            Owned-GuardChild $monitor
+            Owned-PreviewChild $monitor
         }
         $proof['guard_pid']=$monitor.Id
+    } elseif ($PackageLauncher) {
+        $launcher = (Resolve-Path -LiteralPath $PackageLauncher).Path
+        if ([IO.Path]::GetFileName($launcher) -cne 'Start-Shell.cmd' -or
+            (Split-Path -Parent $launcher) -ine (Split-Path -Parent $binary)) {
+            throw 'Launcher must be precisely the cmd in the assembled package.'
+        }
+        $entry = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -NoNewWindow -PassThru `
+            -ArgumentList @('/D','/S','/C',('""{0}""' -f $launcher))
+        $preview = Wait-For 'launcher starts exactly the packaged Shell' {
+            if ($entry.HasExited) { throw "Packaged launcher closed before showing Shell ($($entry.ExitCode))" }
+            Owned-PreviewChild $entry
+        }
+        $proof['launcher_sha256']=(Get-FileHash -LiteralPath $launcher).Hash.ToLowerInvariant()
     } else {
         $preview=Start-Process -FilePath $binary -ArgumentList $mode -NoNewWindow -PassThru
     }
@@ -417,7 +436,7 @@ try {
         # If R/H do not actually reach ShellGuard, its own 15s deadline
         # necessarily kills or replaces this exact child during the interval.
         Start-Sleep -Milliseconds 17000
-        $sameChild=Owned-GuardChild $monitor
+        $sameChild=Owned-PreviewChild $monitor
         if ($monitor.HasExited -or $preview.HasExited -or !$sameChild -or $sameChild.Id -ne $preview.Id -or
             [TaskbarSmoke]::Preview($preview.Id) -ne $hwnd -or ![TaskbarSmoke]::Responsive($hwnd)) {
             throw 'Owned UI did not survive the watchdog heartbeat deadline.'
@@ -432,7 +451,12 @@ try {
     $proof['preview_exited_on_close']=$preview.WaitForExit(6000)
     if (!$proof.preview_exited_on_close) { throw 'Close button did not exit the preview.' }
     if (!$supervised) {
-        $proof['exit_code']=$preview.ExitCode
+        if ($entry) {
+            if (!$entry.WaitForExit(6000)) { throw 'Packaged launcher did not exit with Shell' }
+            $proof['exit_code']=$entry.ExitCode
+        } else {
+            $proof['exit_code']=$preview.ExitCode
+        }
         if ($proof.exit_code -ne 0) { throw 'Unexpected exit code after a requested close' }
     } else {
         # ShellGuard owns that child handle. Our CIM-derived Process can prove
@@ -464,7 +488,7 @@ try {
     if ($otherFixture) { $otherFixture.Dispose() }
     if ($monitor -and !$monitor.HasExited) {
         # Handle for the test-created watchdog only, never Explorer or a PID by name.
-        $stillOwned = Owned-GuardChild $monitor
+        $stillOwned = Owned-PreviewChild $monitor
         $monitor.Kill()
         [void]$monitor.WaitForExit(3000)
         if (!$preview) { $preview=$stillOwned }
@@ -477,6 +501,10 @@ try {
         }
     }
     if ($monitor) { $monitor.Dispose() }
+    if ($entry) {
+        if (!$preview -and !$entry.HasExited) { $preview=Owned-PreviewChild $entry }
+        $entry.Dispose()
+    }
     if ($preview) {
         if (!$preview.HasExited) {
             $ownedHwnd=[TaskbarSmoke]::Preview($preview.Id)
