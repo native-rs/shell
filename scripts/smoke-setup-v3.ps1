@@ -1,11 +1,12 @@
 param(
     [Parameter(Mandatory)][string]$Setup,
     [Parameter(Mandatory)][string]$Binary,
-    [Parameter(Mandatory)][string]$Evidence
+    [Parameter(Mandatory)][string]$Evidence,
+    [string]$PreviousSetup
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:GITHUB_REF -cnotin @('refs/heads/main','refs/heads/release/shell-0.1.0') -or $env:GITHUB_REPOSITORY -cne 'native-rs/shell') {
+    $env:GITHUB_REF -cnotin @('refs/heads/main','refs/heads/release/shell-0.1.1') -or $env:GITHUB_REPOSITORY -cne 'native-rs/shell') {
     throw 'Only the disposable hosted Windows Shell job may run this smoke.'
 }
 $Setup = (Resolve-Path -LiteralPath $Setup).Path
@@ -124,7 +125,9 @@ function Assert-Stock([string]$stage) {
 }
 
 function Assert-OwnPackageAbsent {
-    foreach ($file in @($exe,$shortcut,$arp,$marker,$prefs)) {
+    $absent=@($exe,$shortcut,$arp,$marker)
+    if (!$seedHash) { $absent += $prefs }
+    foreach ($file in $absent) {
         if (Test-Path -LiteralPath $file) { throw "Unexpected Shell install or preferences left at $file" }
     }
 }
@@ -158,11 +161,48 @@ function Save-SetupWindow($p) {
 }
 
 $installed = $false
+$seedHash = $null
+$oldSha = $null
+$priorExe = $null
+function Assert-Preserved {
+    if ($seedHash -and (!(Test-Path -LiteralPath $prefs) -or (Get-FileHash -LiteralPath $prefs).Hash -cne $seedHash)) {
+        throw 'Existing pins/provider preferences changed.'
+    }
+}
 try {
     $wizard = Start-Process -FilePath $Setup -PassThru
     Save-SetupWindow $wizard
     Assert-OwnPackageAbsent
     Assert-Stock 'cancel'
+    if ($PreviousSetup) {
+        $previous=(Resolve-Path -LiteralPath $PreviousSetup).Path
+        $oldSha=(Get-FileHash -LiteralPath $previous).Hash.ToLowerInvariant()
+        if ($oldSha -cne '2a0283861c95badc1ba7d92d8f134afc6272521c3b3c73f2fd8f10ff31d81ebc') { throw 'Refusing unverified old installer' }
+        $old=Start-Process -FilePath $previous -ArgumentList '/silent' -Wait -PassThru
+        if ($old.ExitCode -ne 0) { throw 'Legacy installer failed' }
+        $installed=$true
+        $oldArp=Get-ItemProperty -LiteralPath $arp
+        if ($oldArp.DisplayVersion -cne '0.1.0' -or $oldArp.InstallLocation -ine $folder -or (Get-Content -LiteralPath $marker -Raw).Trim() -ine $exe) {
+            throw 'Genuine 0.1.0 was not registered at the original location.'
+        }
+        $priorExe=(Get-FileHash -LiteralPath $exe).Hash
+        [void](New-Item -ItemType Directory -Force -Path (Split-Path -Parent $prefs))
+        [IO.File]::WriteAllText($prefs, '{"use_path":true,"pins":["user:Sample/ShellUserPin.lnk"]}', [Text.UTF8Encoding]::new($false))
+        $seedHash=(Get-FileHash -LiteralPath $prefs).Hash
+        # A running old panel must stay alive if an installer is opened over it.
+        $oldPanel=Start-Process -FilePath $exe -PassThru
+        for ($i=0;$i -lt 100 -and !$oldPanel.HasExited -and ![SetupObservation]::Panel($oldPanel.Id);$i++) { Start-Sleep -Milliseconds 100 }
+        if ($oldPanel.HasExited -or ![SetupObservation]::Panel($oldPanel.Id)) { throw 'Public 0.1.0 did not open its panel.' }
+        $blocked=Start-Process -FilePath $Setup -ArgumentList '/silent' -PassThru
+        if (!$blocked.WaitForExit(20000) -or $blocked.ExitCode -eq 0 -or $oldPanel.HasExited -or
+            (Get-FileHash -LiteralPath $exe).Hash -cne $priorExe -or (Get-ItemProperty -LiteralPath $arp).DisplayVersion -cne '0.1.0') {
+            throw 'Upgrade did not fail cleanly with active 0.1.0.'
+        }
+        Assert-Preserved
+        $stop=Start-Process -FilePath $exe -ArgumentList '--disable' -Wait -PassThru
+        if ($stop.ExitCode -ne 0 -or !$oldPanel.WaitForExit(7000)) {throw 'Failed to turn off the legacy panel cleanly.'}
+        Assert-Stock 'legacy release and rejected active upgrade'
+    }
 
     $p = Start-Process -FilePath $Setup -ArgumentList '/silent' -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "Silent V3 install failed: $($p.ExitCode)" }
@@ -182,6 +222,16 @@ try {
         throw 'Silent Shell install unexpectedly launched the launcher.'
     }
     Assert-Stock 'install'
+    if ($PreviousSetup) {
+        Assert-Preserved
+        if ($expectedBinary -ceq $priorExe) { throw 'Expected a different application binary after upgrade.' }
+        $entries=@(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | ForEach-Object {Get-ItemProperty -LiteralPath $_.PSPath} | Where-Object {
+            $_.Publisher -eq 'native.' -and ($_.DisplayName -eq 'Shell' -or $_.InstallLocation -eq $folder)
+        })
+        if ($entries.Count -ne 1 -or $entries[0].PSChildName -ine 'native.Shell_is1') {throw 'Duplicated or missing installed Shell registration.'}
+        $shellLinks=@(Get-ChildItem -LiteralPath (Split-Path -Parent $shortcut) -Filter '*.lnk' | Where-Object { $wsh.CreateShortcut($_.FullName).TargetPath -ieq $exe })
+        if ($shellLinks.Count -ne 1 -or $shellLinks[0].FullName -ine $shortcut) { throw 'Expected exactly one installed Shell Start entry.' }
+    }
 
     if ((Get-Content -LiteralPath $marker -Raw).Trim() -ine $exe) { throw 'Invalid Hub marker' }
     function Check-Code($file,$arg,$expected) {
@@ -232,9 +282,14 @@ for ($i=0; $i -lt 60 -and (Test-Path -LiteralPath $uninstall); $i++) {
 }
 Assert-OwnPackageAbsent
 Assert-Stock 'uninstall'
+Assert-Preserved
 if (!$again.WaitForExit(5000) -or $again.ExitCode -ne 0) { throw 'Uninstall did not close the active panel cleanly' }
 if (Test-Path -LiteralPath $uninstall) { throw 'V3 uninstaller left its own executable.' }
 [pscustomobject]@{
+    PreviousOfficialSetupSHA256 = $oldSha
+    RejectedWhileOldPanelRunning = [bool]$PreviousSetup
+    InPlaceSingleRegistration = [bool]$PreviousSetup
+    PreservedUserSettingsSHA256 = $seedHash
     SetupSHA256 = $sha
     Version = $version
     ExplorerPid = $stockPid

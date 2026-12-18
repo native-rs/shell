@@ -1,12 +1,12 @@
 name: Verify per-user Shell package alongside Explorer
 on:
   push:
-    branches: [main, release/shell-0.1.0]
+    branches: [main, release/shell-0.1.1]
 permissions:
   contents: read
 jobs:
   setup:
-    if: github.repository == 'native-rs/shell' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/shell-0.1.0')
+    if: github.repository == 'native-rs/shell' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/shell-0.1.1')
     runs-on: windows-2025
     timeout-minutes: 25
     env:
@@ -44,9 +44,22 @@ jobs:
         shell: pwsh
         timeout-minutes: 5
         run: |
-          & pwsh -NoLogo -NoProfile -STA -File ./scripts/smoke-setup-v3.ps1 -Setup dist/ShellSetup-0.1.0-x64.exe -Binary target/x86_64-pc-windows-msvc/release/Shell.exe -Evidence evidence
+          $version=(Get-Content -Raw -LiteralPath 'setup.json' | ConvertFrom-Json).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
+          $exe="dist/ShellSetup-$version-x64.exe"
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/smoke-setup-v3.ps1 -Setup $exe -Binary target/x86_64-pc-windows-msvc/release/Shell.exe -Evidence evidence
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-Content evidence/setup-v3.json
+      - name: Upgrade the genuine public 0.1.0 package in place
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $legacy=Join-Path $env:RUNNER_TEMP 'ShellSetup-0.1.0-x64.exe'
+          Invoke-WebRequest -Uri 'https://github.com/native-rs/shell/releases/download/v0.1.0/ShellSetup-0.1.0-x64.exe' -OutFile $legacy
+          $version=(Get-Content -Raw -LiteralPath 'setup.json' | ConvertFrom-Json).version
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/smoke-setup-v3.ps1 -Setup "dist/ShellSetup-$version-x64.exe" -PreviousSetup $legacy -Binary target/x86_64-pc-windows-msvc/release/Shell.exe -Evidence evidence/upgrade
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content evidence/upgrade/setup-v3.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: verification-only-shell-session-setup-x64
