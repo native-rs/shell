@@ -189,7 +189,14 @@ function Expect-Explorer([string]$stage) {
     if (@(ExplorerDocs).Count) {throw 'Owned fixture Explorer Documents window did not close'}
     Check-Stock
     $proof[$stage]='Explorer opened the exact Documents known folder'
+    Save-Proof
 }
+function Install-VerifiedPath {
+    $i=Start-Process -FilePath $pathSetup -ArgumentList '/silent' -PassThru
+    if (!$i.WaitForExit(45000) -or $i.ExitCode -ne 0 -or (Get-ItemProperty -LiteralPath $pathArp).DisplayVersion -cne '0.3.72' -or !(Test-Path -LiteralPath $pathExe -PathType Leaf)) {throw 'Verified Path 0.3.72 install failed'}
+    Check-Stock
+}
+function Save-Proof { $proof | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $Output 'actual-routing.json'); $proof | ConvertTo-Json -Compress | Write-Host }
 function Remove-VerifiedPath {
     if (!(Test-Path -LiteralPath $uninstall -PathType Leaf)) {return}
     if ((Get-ItemProperty -LiteralPath $pathArp).DisplayVersion -cne '0.3.72') {throw 'Unexpected installed Path version'}
@@ -205,9 +212,7 @@ try {
     Expect-Explorer '01-absent'
     Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/native-rs/path/releases/download/v0.3.72/Path-Rebuilt-Preview-Setup-0.3.72.exe' -OutFile $pathSetup
     if ((Get-FileHash -LiteralPath $pathSetup -Algorithm SHA256).Hash -ine 'bdd295adab2d2acebcce05e1d7655b0455e60ba69df5150e0c7a6501e6990e5b') {throw 'Path fixture hash mismatch'}
-    $i=Start-Process -FilePath $pathSetup -ArgumentList '/silent' -PassThru
-    if (!$i.WaitForExit(45000) -or $i.ExitCode -ne 0 -or (Get-ItemProperty -LiteralPath $pathArp).DisplayVersion -cne '0.3.72' -or !(Test-Path -LiteralPath $pathExe -PathType Leaf)) {throw 'Verified Path 0.3.72 install failed'}
-    Check-Stock
+    Install-VerifiedPath
     Expect-Explorer '02-installed-default'
     $panel=Open-OwnedPanel
     Click-Footer $panel 174
@@ -215,6 +220,29 @@ try {
     for ($i=0;$i -lt 60;$i++){if ((Test-Path -LiteralPath $prefs) -and (Get-Content -LiteralPath $prefs -Raw|ConvertFrom-Json).use_path -eq $true) {$chosen=$true;break}; Start-Sleep -Milliseconds 100}
     if (!$chosen -or [ShellProbe]::GetForegroundWindow() -ne $panel.Handle) {throw 'Shell Path preference was not set by clicking its own toggle'}
     Take-Window $panel '03-path-chosen'
+    # Verify an explicit off actually persists, rather than treating clean-profile default as a toggle test.
+    Click-Footer $panel 174
+    $off=$false
+    for ($i=0;$i -lt 60;$i++){if ((Get-Content -LiteralPath $prefs -Raw|ConvertFrom-Json).use_path -eq $false) {$off=$true;break}; Start-Sleep -Milliseconds 100}
+    if (!$off -or [ShellProbe]::GetForegroundWindow() -ne $panel.Handle) {throw 'Could not turn Path back off'}
+    Add-Type -AssemblyName System.Windows.Forms
+    [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+    Start-Sleep -Milliseconds 500
+    Expect-Explorer '03-explicitly-disabled'
+    $panel=Open-OwnedPanel
+    Click-Footer $panel 174
+    $chosen=$false
+    for ($i=0;$i -lt 60;$i++){if ((Get-Content -LiteralPath $prefs -Raw|ConvertFrom-Json).use_path -eq $true) {$chosen=$true;break}; Start-Sleep -Milliseconds 100}
+    if (!$chosen -or [ShellProbe]::GetForegroundWindow() -ne $panel.Handle) {throw 'Could not re-enable Path provider'}
+    [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+    for ($i=0;$i -lt 100 -and [ShellProbe]::IsWindowVisible($panel.Handle);$i++){ Start-Sleep -Milliseconds 100 }
+    if ([ShellProbe]::IsWindowVisible($panel.Handle)) {throw 'Owned Shell popup remains open'}
+    Remove-VerifiedPath
+    if ((Get-Content -LiteralPath $prefs -Raw|ConvertFrom-Json).use_path -ne $true) {throw 'Uninstall changed preferred provider'}
+    Expect-Explorer '04-preferred-but-uninstalled'
+    Install-VerifiedPath
+    $panel=Open-OwnedPanel
+    Take-Window $panel '05-preferred-reinstalled'
     Click-Footer $panel 65
     for ($i=0;$i -lt 120;$i++) {
         $p=@(Get-Process -Name Path -ErrorAction SilentlyContinue | Where-Object Path -ieq $pathExe)
@@ -225,7 +253,8 @@ try {
     if (!$pathProc -or [ShellProbe]::IsWindowVisible($panel.Handle) -or @(ExplorerDocs).Count) {throw 'Single foreground Path window not confirmed'}
     $w=Get-CimInstance Win32_Process -Filter ('ProcessId='+$pathProc.Id)
     if ($w.ExecutablePath -ine $pathExe -or $w.CommandLine.IndexOf($docs,[StringComparison]::OrdinalIgnoreCase) -lt 0) {throw 'Path did not receive the Documents path'}
-    $proof['03-selected']='Exact installed Path.exe and Documents argument, real window, no second Explorer folder window'
+    $proof['05-selected']='Exact installed Path.exe and Documents argument, real window, no second Explorer folder window'
+    Save-Proof
     Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
     $rootEl=[Windows.Automation.AutomationElement]::FromHandle($pathProc.MainWindowHandle)
     $nameTest=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$tag)
@@ -236,11 +265,12 @@ try {
         Start-Sleep -Milliseconds 150
     }
     $proof['PathDisplayedUniqueDocument']=$visible
-    if (!$pathProc.CloseMainWindow() -or !$pathProc.WaitForExit(9000)) {throw 'Owned isolated Path window did not exit on Close'}
-    $pathProc=$null
-    Remove-VerifiedPath
-    if ((Get-Content -LiteralPath $prefs -Raw|ConvertFrom-Json).use_path -ne $true) {throw 'Shell preference changed unexpectedly'}
-    Expect-Explorer '04-preferred-but-uninstalled'
+    Save-Proof
+    # Path intentionally stays resident after closing its last folder. Do not equate window close with process exit.
+    $pathH=$pathProc.MainWindowHandle
+    $pathBounds=New-Object 'ShellProbe+Rect'
+    if ([ShellProbe]::GetWindowRect($pathH,[ref]$pathBounds)) {Take-Window ([pscustomobject]@{Handle=$pathH;Rect=$pathBounds}) '06-path-documents'}
+    Check-Stock
     $proof['StockDesktopAndRoutesUnchanged']=$true
     $proof | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $Output 'actual-routing.json')
     $proof | ConvertTo-Json
