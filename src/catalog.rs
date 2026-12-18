@@ -183,20 +183,59 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Entry> {
     items
 }
 
-pub fn matching(items: &[Entry], query: &str) -> Vec<usize> {
+/// In the unfiltered catalog, a visual row is already the index of the app.
+/// Do not retain a second index or lowercase every title until a search is active.
+#[derive(Debug)]
+pub enum Matches {
+    All(usize),
+    Filtered(Vec<usize>),
+}
+
+impl Default for Matches {
+    fn default() -> Self {
+        Self::All(0)
+    }
+}
+
+impl Matches {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::All(n) => *n,
+            Self::Filtered(rows) => rows.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, row: usize) -> Option<usize> {
+        match self {
+            Self::All(n) => (row < *n).then_some(row),
+            Self::Filtered(rows) => rows.get(row).copied(),
+        }
+    }
+}
+
+pub fn matching(items: &[Entry], query: &str) -> Matches {
+    if query.trim().is_empty() {
+        return Matches::All(items.len());
+    }
     let query = query.to_lowercase();
     let tokens: Vec<_> = query.split_whitespace().collect();
-    items
-        .iter()
-        .enumerate()
-        .filter_map(|(ix, e)| {
-            let name = e.name.to_lowercase();
-            tokens
-                .iter()
-                .all(|token| name.contains(token))
-                .then_some(ix)
-        })
-        .collect()
+    Matches::Filtered(
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, e)| {
+                let name = e.name.to_lowercase();
+                tokens
+                    .iter()
+                    .all(|token| name.contains(token))
+                    .then_some(ix)
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -210,9 +249,41 @@ mod tests {
             target: Target::Shortcut(PathBuf::new()),
             aliases: Vec::new(),
         };
-        assert_eq!(matching(&[e], "  БЛОК  НОВ "), vec![0]);
+        let rows = matching(&[e], "  БЛОК  НОВ ");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.get(0), Some(0));
+        assert_eq!(rows.get(1), None);
     }
 
+    #[test]
+    fn blank_queries_are_identity_views_and_filtered_rows_keep_their_app_index() {
+        let items: Vec<_> = ["Альфа", "Бета", "Альфа бета"]
+            .into_iter()
+            .map(|name| Entry {
+                id: name.into(),
+                name: name.into(),
+                target: Target::Shortcut(PathBuf::new()),
+                aliases: Vec::new(),
+            })
+            .collect();
+        for query in ["", " \t\n", "\u{2003}"] {
+            let all = matching(&items, query);
+            assert!(matches!(all, Matches::All(3)));
+            assert_eq!(all.get(0), Some(0));
+            assert_eq!(all.get(2), Some(2));
+            assert_eq!(all.get(3), None);
+            assert_eq!(all.get(usize::MAX), None);
+        }
+        let filtered = matching(&items, "  БЕта ");
+        assert_eq!(
+            (filtered.len(), filtered.get(0), filtered.get(1)),
+            (2, Some(1), Some(2))
+        );
+        assert_eq!(filtered.get(2), None);
+        assert!(matching(&items, "нет такого").is_empty());
+        assert!(matching(&[], "").is_empty());
+        assert_eq!(Matches::default().get(0), None);
+    }
     #[test]
     fn distinct_links_and_no_symlink_traversal() {
         let temp = tempfile::tempdir().unwrap();
