@@ -221,21 +221,26 @@ pub fn matching(items: &[Entry], query: &str) -> Matches {
     if query.trim().is_empty() {
         return Matches::All(items.len());
     }
-    let query = query.to_lowercase();
+    let query = query.trim().to_lowercase();
     let tokens: Vec<_> = query.split_whitespace().collect();
-    Matches::Filtered(
-        items
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, e)| {
-                let name = e.name.to_lowercase();
-                tokens
-                    .iter()
-                    .all(|token| name.contains(token))
-                    .then_some(ix)
-            })
-            .collect(),
-    )
+    // Enter activates the first row. Keep the existing catalogue order within
+    // each rank, but never let a similarly named helper displace an exact app.
+    let mut exact = Vec::new();
+    let mut prefix = Vec::new();
+    let mut contains = Vec::new();
+    for (ix, app) in items.iter().enumerate() {
+        let name = app.name.to_lowercase();
+        if name == query {
+            exact.push(ix);
+        } else if name.starts_with(&query) {
+            prefix.push(ix);
+        } else if tokens.iter().all(|token| name.contains(token)) {
+            contains.push(ix);
+        }
+    }
+    exact.append(&mut prefix);
+    exact.append(&mut contains);
+    Matches::Filtered(exact)
 }
 
 #[cfg(test)]
@@ -284,6 +289,36 @@ mod tests {
         assert!(matching(&[], "").is_empty());
         assert_eq!(Matches::default().get(0), None);
     }
+    #[test]
+    fn exact_app_precedes_prefixes_and_substrings_without_losing_identity() {
+        // This is the order in which the already alphabetised catalog arrives.
+        let items: Vec<_> = [
+            "Архив Заметки",
+            "Заметки",
+            "Заметки",
+            "Заметки Плюс",
+            "Мои Заметки",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| Entry {
+            id: i.to_string(),
+            name: name.into(),
+            target: Target::Shortcut(PathBuf::from(i.to_string())),
+            aliases: Vec::new(),
+        })
+        .collect();
+        let results = matching(&items, "  зАМЕТКИ ");
+        assert_eq!(
+            (0..results.len())
+                .map(|r| results.get(r).unwrap())
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 0, 4]
+        );
+        assert_eq!(matching(&items, "плюс замет").get(0), Some(3));
+        assert_eq!(matching(&items, "хив").get(0), Some(0));
+    }
+
     #[test]
     fn distinct_links_and_no_symlink_traversal() {
         let temp = tempfile::tempdir().unwrap();
