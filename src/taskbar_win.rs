@@ -363,7 +363,7 @@ impl Drop for Hooks {
     }
 }
 
-fn perform_pending(model: &mut Model, flush: bool) {
+fn perform_pending(model: &mut Model, flush: bool) -> bool {
     let (destroyed, overflow) = PENDING.with(|slot| {
         let mut pending = slot.borrow_mut();
         if flush {
@@ -374,7 +374,7 @@ fn perform_pending(model: &mut Model, flush: bool) {
             std::mem::take(&mut pending.overflow),
         )
     });
-    model.invalidate(&destroyed, overflow);
+    model.invalidate(&destroyed, overflow)
 }
 
 struct Tile {
@@ -489,10 +489,21 @@ impl Drop for Preview {
 }
 
 impl Preview {
-    fn refresh(&mut self, hwnd: HWND) {
-        perform_pending(&mut self.model, true);
-        self.model.update(snapshot(std::process::id()));
-        self.notice = self.notice.filter(|(ticket, _)| self.model.has(*ticket));
+    fn refresh(&mut self, hwnd: HWND, first: bool) {
+        let lost = perform_pending(&mut self.model, true);
+        let changed = self.model.update(snapshot(std::process::id()));
+        let notice = self.notice.filter(|(ticket, _)| self.model.has(*ticket));
+        // Explicit page/theme/DPI changes use repaint directly. Initial empty
+        // layouts and a failed child creation still need their normal retry.
+        if !first
+            && !lost
+            && !changed
+            && self.notice == notice
+            && self.tiles.len() == self.layout.visible
+        {
+            return;
+        }
+        self.notice = notice;
         PENDING.with(|slot| {
             slot.borrow_mut().known = self
                 .model
@@ -968,7 +979,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             if msg == WAKE || (msg == WM_TIMER && wp == RESCAN_TIMER) {
                 unsafe { KillTimer(hwnd, RESCAN_TIMER) };
-                state.refresh(hwnd);
+                state.refresh(hwnd, false);
                 return 0;
             }
             if matches!(
@@ -1164,7 +1175,7 @@ pub(crate) fn open_bar(
     }
     PENDING.with(|slot| slot.borrow_mut().host = hwnd);
     bar.hooks = Some(Hooks::new(true)?);
-    bar.model.borrow_mut().refresh(hwnd);
+    bar.model.borrow_mut().refresh(hwnd, true);
     if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != ptr {
         return Err(io::Error::other("Панель закрылась при запуске"));
     }
@@ -1230,6 +1241,55 @@ mod tests {
             std::thread::sleep(Duration::from_millis(12));
         }
         false
+    }
+
+    #[test]
+    #[ignore = "requires an interactive disposable Windows desktop"]
+    fn session_bar_repeated_snapshot_does_not_invalidate_children() {
+        // This is the actual --enable bar with its Start channel, WndProc and
+        // window controls, not a second implementation for tests.
+        let (tx, rx) = async_channel::bounded(1);
+        let bar = open_bar(Some(tx), None).expect("open side-by-side session bar");
+        let hwnd = bar.hwnd;
+        let (start, close) = {
+            let state = bar.model.borrow();
+            (state.start.as_ref().unwrap().0, state.controls[2])
+        };
+        let observed = [hwnd, start, close];
+        let dirty = |h| unsafe { GetUpdateRect(h, null_mut(), 0) != 0 };
+        let clean = || {
+            for h in observed {
+                assert_ne!(unsafe { ValidateRect(h, null()) }, 0);
+                assert!(!dirty(h));
+            }
+        };
+        // Refresh once after opening so the snapshot has the final desktop state.
+        unsafe { SendMessageW(hwnd, WAKE, 0, 0) };
+        clean();
+        for _ in 0..20 {
+            unsafe { SendMessageW(hwnd, WAKE, 0, 0) };
+            assert!(
+                observed.iter().all(|&h| !dirty(h)),
+                "redundant invalidation"
+            );
+        }
+        // Positive control: the previous policy repainted after every snapshot.
+        // On this same HWND, every forced refresh must dirty the native Start button.
+        for _ in 0..20 {
+            clean();
+            bar.model.borrow_mut().refresh(hwnd, true);
+            assert!(dirty(start), "positive control failed to invalidate Start");
+        }
+        clean();
+        // External appearance changes must still repaint even with the same tasks.
+        unsafe { SendMessageW(hwnd, WM_THEMECHANGED, 0, 0) };
+        assert!(dirty(start), "same-task theme change was lost");
+        // Use the real native Start button after the skipped repaints.
+        unsafe { SendMessageW(start, BM_CLICK, 0, 0) };
+        assert_eq!(rx.try_recv(), Ok(()));
+        eprintln!(
+            "20 identical snapshots: 0 redundant invalidations; forced refresh positive control: 20/20; theme repaint and Start command OK."
+        );
     }
 
     #[test]

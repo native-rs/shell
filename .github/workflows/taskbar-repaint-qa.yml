@@ -1,0 +1,56 @@
+name: Shell taskbar repaint QA
+on:
+  push:
+    branches: [qa/taskbar-repaint-062]
+permissions:
+  contents: read
+jobs:
+  preview:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/taskbar-repaint-062'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build exact isolated Shell binary
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted disposable Windows only' }
+          cargo build --locked --release --bin Shell
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item evidence -ItemType Directory -Force | Out-Null
+          (Get-FileHash target/release/Shell.exe -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content evidence/shell-sha256.txt
+          git rev-parse HEAD | Set-Content evidence/head.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shell-repaint-unpublished-candidate
+          path: |
+            target/release/Shell.exe
+            evidence/shell-sha256.txt
+            evidence/head.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Test update rectangles in the actual preview window procedure
+        shell: pwsh
+        run: |
+          $log=@(& cargo test --locked --release --bin Shell taskbar_win::tests::session_bar_repeated_snapshot_does_not_invalidate_children -- --exact --ignored --nocapture)
+          $code=$LASTEXITCODE
+          $log | Tee-Object -FilePath evidence/update-rect-test.txt
+          if ($code -ne 0 -or ($log -join "`n") -notmatch '(?m)^test result: ok\. 1 passed; 0 failed;') { throw 'Actual repaint test did not pass.' }
+      - name: Exercise Hub launch argument, real window buttons and owned popup on stock desktop
+        if: '!cancelled()'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/smoke-bottom-bar.ps1 -Exe target/release/Shell.exe -Output evidence -Session
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: shell-repaint-qa-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7

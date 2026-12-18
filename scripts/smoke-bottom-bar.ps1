@@ -10,7 +10,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $supervised = $GuardExe -or $FallbackFixture
 $kitBranch = $env:GITHUB_REF -ceq 'refs/heads/qa/windows-11-preview-kit'
-$installBranch = ($env:GITHUB_REF -cin @('refs/heads/main','refs/heads/release/shell-0.1.0')) -and $Session -and !$supervised -and !$PackageLauncher
+$repaintBranch = $env:GITHUB_REF -ceq 'refs/heads/qa/taskbar-repaint-062'
+$installBranch = ($repaintBranch -or $env:GITHUB_REF -cin @('refs/heads/main','refs/heads/release/shell-0.1.0')) -and $Session -and !$supervised -and !$PackageLauncher
 $ownerBranch = $env:GITHUB_REF -ceq 'refs/heads/qa/shell-session-ownership'
 if ($OwnershipCase -and (!$ownerBranch -or !$Session -or !$supervised -or $PackageLauncher)) {
     throw 'Only the disposable ownership smoke may send session messages or close its own guard.'
@@ -181,6 +182,11 @@ public static class TaskbarSmoke {
         return SendMessageTimeoutW(hwnd,message,confirmed ? new UIntPtr(1) : UIntPtr.Zero,
             IntPtr.Zero,34,2000,out result) != IntPtr.Zero && (!query || result.ToUInt64()==1);
     }
+    public static bool EscapeOwnedPanel(IntPtr panel,IntPtr bar,uint pid) {
+        return panel!=IntPtr.Zero && panel==OpenPanel(pid,bar) && Owner(panel)==pid &&
+            GetForegroundWindow()==panel && PostMessage(panel,0x0100,new UIntPtr(0x1B),new IntPtr(0x10001)) &&
+            PostMessage(panel,0x0101,new UIntPtr(0x1B),new IntPtr(unchecked((int)0xC0010001)));
+    }
     public static bool CloseOwned(IntPtr hwnd,uint process) {
         return Owner(hwnd)==process && Class(hwnd)==PreviewClass && PostMessage(hwnd,0x0010,UIntPtr.Zero,IntPtr.Zero);
     }
@@ -350,6 +356,16 @@ try {
         throw 'Preview is not a non-activating tool beside the stock desktop'
     }
     $null=Wait-For 'exactly one task button for its own synthetic fixture' { Find-Task $title }
+    if ($repaintBranch) {
+        $oldTitle=$title
+        $title="Переименовано $tag"
+        $fixture.Text=$title
+        $null=Wait-For 'owned window rename updates button without leaving old caption' {
+            ([TaskbarSmoke]::Button($hwnd,$preview.Id,$title) -ne [IntPtr]::Zero) -and
+            ([TaskbarSmoke]::Button($hwnd,$preview.Id,$oldTitle) -eq [IntPtr]::Zero)
+        }
+        $proof['renamed_fixture_updated']=$true
+    }
     $proof['window_list_proved']=$true
     $proof['preview_rect']=Capture-Preview $hwnd
     $otherFixture=[Windows.Forms.Form]::new()
@@ -431,13 +447,17 @@ try {
                 throw 'Start not responding or original taskbar disappeared'
             }
             $opens += $panel.ToInt64()
-            if (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,$mark)) { throw 'Cannot toggle Start closed.' }
+            if ($repaintBranch -and $cycle -eq 1) {
+                $null=Wait-For 'focused owned panel can receive Escape' { [TaskbarSmoke]::GetForegroundWindow() -eq $panel }
+                if (![TaskbarSmoke]::EscapeOwnedPanel($panel,$hwnd,$preview.Id)) { throw 'Cannot route Escape to owned popup' }
+            } elseif (![TaskbarSmoke]::ClickButton($hwnd,$preview.Id,$mark)) { throw 'Cannot toggle Start closed.' }
             $null=Wait-For 'Start closed without terminating the host' { ![TaskbarSmoke]::IsWindow($panel) }
             if ($preview.HasExited -or [TaskbarSmoke]::Preview($preview.Id) -ne $hwnd -or ![TaskbarSmoke]::Responsive($hwnd)) {
                 throw 'Closing Start terminated or replaced the host'
             }
         }
         $proof['same_pid_start_open_twice']=$opens
+        if ($repaintBranch) { $proof['escape_closed_start_only']=$true }
         $null=Wait-For 'other task still listed after Start closed twice' { Find-Task $otherFixture.Text }
         $duplicate=Start-Process -FilePath $binary -ArgumentList $mode -NoNewWindow -PassThru
         try {
