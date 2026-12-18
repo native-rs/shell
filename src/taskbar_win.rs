@@ -363,7 +363,7 @@ impl Drop for Hooks {
     }
 }
 
-fn perform_pending(model: &mut Model, flush: bool) {
+fn perform_pending(model: &mut Model, flush: bool) -> bool {
     let (destroyed, overflow) = PENDING.with(|slot| {
         let mut pending = slot.borrow_mut();
         if flush {
@@ -374,7 +374,7 @@ fn perform_pending(model: &mut Model, flush: bool) {
             std::mem::take(&mut pending.overflow),
         )
     });
-    model.invalidate(&destroyed, overflow);
+    model.invalidate(&destroyed, overflow)
 }
 
 struct Tile {
@@ -489,10 +489,21 @@ impl Drop for Preview {
 }
 
 impl Preview {
-    fn refresh(&mut self, hwnd: HWND) {
-        perform_pending(&mut self.model, true);
-        self.model.update(snapshot(std::process::id()));
-        self.notice = self.notice.filter(|(ticket, _)| self.model.has(*ticket));
+    fn refresh(&mut self, hwnd: HWND, first: bool) {
+        let lost = perform_pending(&mut self.model, true);
+        let changed = self.model.update(snapshot(std::process::id()));
+        let notice = self.notice.filter(|(ticket, _)| self.model.has(*ticket));
+        // Explicit page/theme/DPI changes use repaint directly. Initial empty
+        // layouts and a failed child creation still need their normal retry.
+        if !first
+            && !lost
+            && !changed
+            && self.notice == notice
+            && self.tiles.len() == self.layout.visible
+        {
+            return;
+        }
+        self.notice = notice;
         PENDING.with(|slot| {
             slot.borrow_mut().known = self
                 .model
@@ -968,7 +979,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             if msg == WAKE || (msg == WM_TIMER && wp == RESCAN_TIMER) {
                 unsafe { KillTimer(hwnd, RESCAN_TIMER) };
-                state.refresh(hwnd);
+                state.refresh(hwnd, false);
                 return 0;
             }
             if matches!(
@@ -1164,7 +1175,7 @@ pub(crate) fn open_bar(
     }
     PENDING.with(|slot| slot.borrow_mut().host = hwnd);
     bar.hooks = Some(Hooks::new(true)?);
-    bar.model.borrow_mut().refresh(hwnd);
+    bar.model.borrow_mut().refresh(hwnd, true);
     if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != ptr {
         return Err(io::Error::other("Панель закрылась при запуске"));
     }
