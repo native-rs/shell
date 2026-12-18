@@ -1,0 +1,37 @@
+name: Verify Start with empty and real pins
+on:
+  push:
+    branches: [qa/start-empty-pins-062]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/start-empty-pins-062'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Unit tests and build
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable Windows runner required.' }
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --release --locked --bin Shell
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --bin Shell
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Exercise the visible Start button and search
+        shell: pwsh
+        run: |
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/qa-start-empty.ps1 -Exe target/release/Shell.exe -Output evidence
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: shell-start-keyboard-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
