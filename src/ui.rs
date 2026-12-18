@@ -1,6 +1,6 @@
 use crate::{
     apps_folder,
-    catalog::{self, Entry},
+    catalog::{self, Entry, Matches},
     platform,
     prefs::{self, Preferences},
     supervised::Protocol,
@@ -375,7 +375,7 @@ struct StartPanel {
     data: Option<Scan>,
     query: Entity<InputState>,
     query_text: String,
-    matches: Vec<usize>,
+    matches: Matches,
     selection: Option<usize>,
     scroll: UniformListScrollHandle,
     list_focus: FocusHandle,
@@ -421,7 +421,7 @@ impl StartPanel {
             data: None,
             query,
             query_text: String::new(),
-            matches: Vec::new(),
+            matches: Matches::default(),
             selection: None,
             scroll: UniformListScrollHandle::new(),
             list_focus: cx.focus_handle().tab_stop(true),
@@ -528,7 +528,7 @@ impl StartPanel {
     }
 
     fn launch_selected(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(i) = self.selection.and_then(|i| self.matches.get(i)).copied() {
+        if let Some(i) = self.selection.and_then(|i| self.matches.get(i)) {
             self.act(Cmd::Launch(i), w, cx);
         }
     }
@@ -664,7 +664,7 @@ impl StartPanel {
             cx.stop_propagation();
         } else if modifiers.control
             && k == "p"
-            && let Some(i) = self.selection.and_then(|i| self.matches.get(i)).copied()
+            && let Some(i) = self.selection.and_then(|i| self.matches.get(i))
         {
             self.act(Cmd::Pin(i), w, cx);
             cx.stop_propagation();
@@ -726,10 +726,7 @@ impl StartPanel {
         w: &Window,
         cx: &Context<Self>,
     ) -> Vec<Stateful<Div>> {
-        let visible: Vec<_> = range
-            .clone()
-            .filter_map(|i| self.matches.get(i).copied())
-            .collect();
+        let visible: Vec<_> = range.clone().filter_map(|i| self.matches.get(i)).collect();
         self.request_icons(visible, w, cx);
         let pixels = Self::icon_size(w);
         let c = NativeTheme::get(cx).tokens.colors;
@@ -738,7 +735,7 @@ impl StartPanel {
         };
         range
             .filter_map(|row_index| {
-                let i = *self.matches.get(row_index)?;
+                let i = self.matches.get(row_index)?;
                 let app = data.apps.get(i)?;
                 let pinned = data.prefs.pins.iter().any(|id| app.matches_pin(id));
                 Some(
@@ -784,10 +781,9 @@ impl StartPanel {
             .collect()
     }
 
-    fn pins(&self, pixels: i32, cx: &Context<Self>) -> Div {
+    fn pins(&self, pins: &[usize], pixels: i32, cx: &Context<Self>) -> Div {
         let c = NativeTheme::get(cx).tokens.colors;
         let mut grid = stack().w_full().gap(px(2.));
-        let pins = self.pinned();
         if let Some(data) = &self.data {
             for entries in pins.chunks(PIN_COLS) {
                 let mut line = row().w_full().h(px(67.));
@@ -821,15 +817,6 @@ impl StartPanel {
                 grid = grid.child(line);
             }
         }
-        if pins.is_empty() {
-            grid = grid.child(
-                div()
-                    .py(px(8.))
-                    .text_size(px(12.))
-                    .text_color(gpui_rgb(c.muted))
-                    .child("Чтобы закрепить приложение, нажмите значок справа от его названия."),
-            );
-        }
         stack()
             .px(px(24.))
             .pt(px(14.))
@@ -843,8 +830,13 @@ impl StartPanel {
 impl Render for StartPanel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let search_active = !self.query_text.trim().is_empty();
-        if !search_active {
-            self.request_icons(self.pinned(), w, cx);
+        let pins = if search_active {
+            Vec::new()
+        } else {
+            self.pinned()
+        };
+        if !pins.is_empty() {
+            self.request_icons(pins.iter().copied(), w, cx);
         }
         let pixels = Self::icon_size(w);
         let theme = NativeTheme::get(cx);
@@ -877,9 +869,7 @@ impl Render for StartPanel {
         let mut body = stack()
             .flex_1()
             .min_h_0()
-            .when(!search_active && d.is_some(), |b| {
-                b.child(self.pins(pixels, cx))
-            });
+            .when(!pins.is_empty(), |b| b.child(self.pins(&pins, pixels, cx)));
         body = body.child(
             row()
                 .h(px(35.))
