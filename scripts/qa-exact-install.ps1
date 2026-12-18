@@ -210,7 +210,7 @@ try {
     $prefsHash=(Get-FileHash -LiteralPath $prefs).Hash
     Check-Code $exe '--status' 3
     Check-Code $exe '--disable' 0
-    & pwsh -NoLogo -NoProfile -STA -File (Join-Path $PSScriptRoot 'smoke-bottom-bar.ps1') -Session -Exe $exe -Output (Join-Path $out 'installed')
+    & pwsh -NoLogo -NoProfile -STA -File (Join-Path $PSScriptRoot 'qa-exact-bottom-bar.ps1') -Session -Exe $exe -Output (Join-Path $out 'installed')
     if ($LASTEXITCODE) { throw 'Installed taskbar/Start smoke failed' }
     Check-Code $exe '--status' 3
     Assert-Stock 'installed launch'
