@@ -1,0 +1,30 @@
+name: Measure real Start reopening with and without on-demand rediscovery (QA only)
+on:
+  push:
+    branches: [qa/start-reopen-bound-062]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/start-reopen-bound-062'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked --bin Shell
+      - name: Open and close the optional Shell's real Start thirteen times
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/qa-reopen-bound.ps1 -Session -Exe target/release/Shell.exe -Output evidence
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content evidence/reopen-abba.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: telemetry-only-no-binary
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7

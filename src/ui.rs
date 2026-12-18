@@ -344,7 +344,17 @@ struct Scan {
     hub_available: bool,
 }
 impl Scan {
-    fn run() -> Self {
+    fn run(ordinal: usize) -> Self {
+        // QA-only immutable-catalog bound; never ship a stale AppsFolder snapshot.
+        static SNAP: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
+        let cached = ordinal > 0 && matches!((ordinal-1)%4, 1|2);
+        let apps = if cached {
+            SNAP.get().expect("warmup snapshot required").clone()
+        } else {
+            let v = apps_folder::discover();
+            if ordinal == 0 { let _ = SNAP.set(v.clone()); }
+            v
+        };
         let issue = |error| Some(format!("Не удалось прочитать настройки Shell: {error}"));
         let (prefs_file, prefs, config_error) = match prefs::path() {
             Ok(path) => match Preferences::load(&path) {
@@ -354,7 +364,7 @@ impl Scan {
             Err(e) => (None, Preferences::default(), issue(e)),
         };
         Self {
-            apps: apps_folder::discover(),
+            apps,
             prefs_file,
             prefs,
             issue: config_error,
@@ -372,6 +382,9 @@ struct IconKey {
 type CachedIcon = (IconKey, Option<Arc<RenderImage>>);
 
 struct StartPanel {
+    qa_start: std::time::Instant,
+    qa_ordinal: usize,
+    qa_measured: bool,
     data: Option<Scan>,
     query: Entity<InputState>,
     query_text: String,
@@ -389,8 +402,11 @@ struct StartPanel {
 
 impl StartPanel {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
-        let v = Self::empty(w, cx);
-        let task = cx.background_spawn(async { Scan::run() });
+        static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let ordinal = OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut v = Self::empty(w, cx);
+        v.qa_ordinal = ordinal;
+        let task = cx.background_spawn(async move { Scan::run(ordinal) });
         cx.spawn_in(w, async move |entity, cx| {
             let data = task.await;
             let _ = entity.update_in(cx, |this, _, cx| {
@@ -418,6 +434,7 @@ impl StartPanel {
         );
         query.update(cx, |input, cx| input.focus(w, cx));
         Self {
+            qa_start: std::time::Instant::now(), qa_ordinal: 0, qa_measured: false,
             data: None,
             query,
             query_text: String::new(),
@@ -829,6 +846,17 @@ impl StartPanel {
 
 impl Render for StartPanel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.qa_measured && let Some(data) = self.data.as_ref() {
+            let us = self.qa_start.elapsed().as_micros();
+            self.qa_measured=true;
+            if let Some(dir)=std::env::var_os("NATIVE_SHELL_QA_VIS") {
+                use std::hash::{Hash, Hasher};
+                let mut h=std::collections::hash_map::DefaultHasher::new();
+                for e in &data.apps {e.id.hash(&mut h); e.name.hash(&mut h); e.aliases.hash(&mut h); format!("{:?}",e.target).hash(&mut h);}
+                let text=format!("{} {} {} {}",self.qa_ordinal,us,data.apps.len(),h.finish());
+                std::fs::write(std::path::Path::new(&dir).join(format!("open-{}.txt",self.qa_ordinal)),text).unwrap();
+            }
+        }
         let search_active = !self.query_text.trim().is_empty();
         let pins = if search_active {
             Vec::new()
