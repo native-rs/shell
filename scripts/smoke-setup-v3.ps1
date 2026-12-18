@@ -5,7 +5,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:GITHUB_REF -cnotin @('refs/heads/main','refs/heads/release/shell-0.1.0') -or $env:GITHUB_REPOSITORY -cne 'native-rs/shell') {
+    ($env:GITHUB_REF -cne 'refs/heads/qa/repaint-owned-lifecycle-062' -or $env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_EVENT_NAME -cne 'push') -or $env:GITHUB_REPOSITORY -cne 'native-rs/shell') {
     throw 'Only the disposable hosted Windows Shell job may run this smoke.'
 }
 $Setup = (Resolve-Path -LiteralPath $Setup).Path
@@ -123,8 +123,10 @@ function Assert-Stock([string]$stage) {
     }
 }
 
-function Assert-OwnPackageAbsent {
-    foreach ($file in @($exe,$shortcut,$arp,$marker,$prefs)) {
+function Assert-OwnPackageAbsent([switch]$PreservePreferences) {
+    $ownedPaths = @($exe,$shortcut,$arp,$marker)
+    if (!$PreservePreferences) { $ownedPaths += $prefs }
+    foreach ($file in $ownedPaths) {
         if (Test-Path -LiteralPath $file) { throw "Unexpected Shell install or preferences left at $file" }
     }
 }
@@ -201,6 +203,11 @@ try {
         }
         throw 'Missing Shell panel'
     }
+    # Synthetic existing choices; neither session control nor uninstall should remove them.
+    $settingsDir = [IO.Path]::GetDirectoryName($prefs)
+    [void][IO.Directory]::CreateDirectory($settingsDir)
+    [IO.File]::WriteAllText($prefs, '{"use_path":false,"pins":["fixture:закреплённое приложение"]}')
+    $prefsHash=(Get-FileHash -LiteralPath $prefs).Hash
     Check-Code $exe '--status' 3
     Check-Code $exe '--disable' 0
     & pwsh -NoLogo -NoProfile -STA -File (Join-Path $PSScriptRoot 'smoke-bottom-bar.ps1') -Session -Exe $exe -Output (Join-Path $out 'installed')
@@ -230,11 +237,14 @@ try {
 for ($i=0; $i -lt 60 -and (Test-Path -LiteralPath $uninstall); $i++) {
     Start-Sleep -Milliseconds 150
 }
-Assert-OwnPackageAbsent
+Assert-OwnPackageAbsent -PreservePreferences
+if ((Get-FileHash -LiteralPath $prefs).Hash -cne $prefsHash) { throw 'Existing Shell settings did not survive.' }
 Assert-Stock 'uninstall'
 if (!$again.WaitForExit(5000) -or $again.ExitCode -ne 0) { throw 'Uninstall did not close the active panel cleanly' }
 if (Test-Path -LiteralPath $uninstall) { throw 'V3 uninstaller left its own executable.' }
 [pscustomobject]@{
+    SourceSHA = '78ec1112993f8b006a1c9aff418e030ab8adb3b6'
+    PreferencesByteIdentical = $true
     SetupSHA256 = $sha
     Version = $version
     ExplorerPid = $stockPid
