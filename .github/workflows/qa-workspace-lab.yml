@@ -1,0 +1,54 @@
+name: Shell workspace lab with independent reset
+on:
+  push:
+    branches: [qa/workspace-owned-reset]
+permissions:
+  contents: read
+jobs:
+  lab:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/workspace-owned-reset'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: native-rs/shell
+          ref: 2c0057de5091b15e7c181f6ed783a019ab75a4a7
+          path: lab-guard-source
+          persist-credentials: false
+      - name: Parse disposable runner script
+        shell: pwsh
+        run: |
+          $e = $null; $t = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/qa/workspace-reset.ps1),[ref]$t,[ref]$e) | Out-Null
+          if ($e) { $e | Format-List; exit 1 }
+      - name: Build opt-in Shell and pinned independent guard/fixture
+        shell: pwsh
+        run: |
+          cargo build --release --locked --features workspace-lab --bin Shell
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Push-Location lab-guard-source
+          try {
+            cargo build --release --locked -p native-shell-guard --bin ShellGuard
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cargo test --locked -p native-shell-guard --test owned_lifecycle --no-run
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+      - name: Observe two normal opt-in workspace sessions and reset them externally
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $fixtures=@(Get-ChildItem lab-guard-source/target/debug/deps/owned_lifecycle-*.exe)
+          if ($fixtures.Count -ne 1) { throw 'Expected a single synthetic recovery fixture.' }
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/qa/workspace-reset.ps1 -Shell target/release/Shell.exe -Guard lab-guard-source/target/release/ShellGuard.exe -Fallback $fixtures[0].FullName -Output evidence
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: workspace-lab-proof-no-binaries
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
