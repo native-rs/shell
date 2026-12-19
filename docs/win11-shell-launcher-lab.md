@@ -6,6 +6,12 @@
 
 [Windows Server 2025 evidence](https://github.com/native-rs/shell/actions/runs/50468141516/artifacts/17302265936), at the lab's bf07c8201ed4584b823b5a1adf1cf3abcd5a8c79: two real interactive Workspace sessions, owned desktop/panel and physical click into Start. Independent guard stop ended the exact owned child (exit 74) in 35 ms and 27 ms with all owned windows gone. The existing Explorer, its taskbar/working area and Winlogon settings did not change. This proves controlled side-by-side reset only. It is not a Windows 11 login test.
 
+## What the free Windows 11 CI image can and cannot prove
+
+[Read-only windows-11-arm run](https://github.com/native-rs/shell/actions/runs/50477907547) ([JSON receipt](https://github.com/native-rs/shell/actions/runs/50477907547/artifacts/17306022084)) reported Windows 11 Enterprise ARM64, build 26200.10251, client role and ARM64 PowerShell. The runner was in active console session 2 on WinSta0 and its Default input desktop opened. Explorer owned the actual shell desktop and taskbar, both unchanged. The optional Client-EmbeddedShellLauncher feature was present but disabled; the WESL class was not visible in that untouched baseline.
+
+The disposable probe was visible and received thread-local focus, but did not become the real system foreground window. Therefore no test key was sent and real foreground input was not proven. The run did not enable Shell Launcher, enroll the device, change its registry or attempt sign-out/logon. It provides Windows 11 ARM64 desktop/feature inventory only, not a substitute for the private interactive x64 VM or exact product acceptance. Standard runner availability: [GitHub-hosted runners reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+
 ## 1. Check the VM before approving any mutation
 
 - Private, unjoined Windows 11 Enterprise x64 guest (or a verified compatible Enterprise edition), using the hypervisor console, not an RDP/browser/CI-only desktop. No organizational policy, MDM, personal profile, secrets or production data. Record OS edition/build, DPI, console method, device architecture and virtual disk identity; no credentials in evidence. The [Shell Launcher edition list](https://learn.microsoft.com/windows/configuration/shell-launcher/) excludes Home and Pro.
