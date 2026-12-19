@@ -128,7 +128,7 @@ pub fn discover() -> Vec<Entry> {
 
 pub fn launch(target: &Target) -> io::Result<()> {
     match target {
-        Target::Shortcut(path) => crate::platform::launch_shortcut(path),
+        Target::Shortcut { path, stamp } => crate::platform::launch_shortcut(path, stamp),
         Target::Packaged(id) => {
             let _apartment = Apartment::new().map_err(io::Error::other)?;
             // This requests ordinary user activation of a current AppsFolder
@@ -161,7 +161,7 @@ impl Drop for Dc {
 
 fn icon_apartment(target: &Target, pixels: i32, dc: &Dc) -> Option<Arc<RenderImage>> {
     let item = match target {
-        Target::Shortcut(path) => shortcut_item(path),
+        Target::Shortcut { path, .. } => shortcut_item(path),
         Target::Packaged(id) => package_item(id),
     }?;
     let factory = item.cast::<IShellItemImageFactory>().ok()?;
@@ -264,7 +264,7 @@ mod tests {
 
         let links: Vec<_> = catalog
             .iter()
-            .filter(|app| matches!(app.target, Target::Shortcut(_)))
+            .filter(|app| matches!(app.target, Target::Shortcut { .. }))
             .take(48)
             .map(|app| (app.id.clone(), app.target.clone()))
             .collect();
@@ -285,7 +285,7 @@ mod tests {
             .iter()
             .filter_map(|app| match &app.target {
                 Target::Packaged(id) => Some((id.clone(), app.target.clone())),
-                Target::Shortcut(_) => None,
+                Target::Shortcut { .. } => None,
             })
             .collect();
         if packages.is_empty() {
