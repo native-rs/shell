@@ -1,0 +1,32 @@
+name: Shell explicit Windows/Run action routes (QA only)
+on:
+  push:
+    branches: [qa/shell-action-providers]
+permissions:
+  contents: read
+jobs:
+  route:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/shell-action-providers'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python scripts/qa/action-bounds.py
+      - run: cargo build --release --locked --bin Shell
+      - name: Route the real Shell menu action through stock Windows and released Run
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/qa/shell-actions.ps1 -Exe target/release/Shell.exe -Output evidence
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: shell-actions-visual-and-functional-no-binaries
+          path: |
+            evidence/*.json
+            evidence/*.png
+          if-no-files-found: warn
+          retention-days: 7
