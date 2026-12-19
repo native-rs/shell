@@ -123,7 +123,7 @@ mod windows {
             && !units.iter().any(|&c| c < 32 || c == b':' as u16)
     }
 
-    fn checked_shortcut(path: &Path) -> io::Result<()> {
+    fn checked_shortcut(path: &Path) -> io::Result<Metadata> {
         if !path.is_absolute()
             || !path
                 .extension()
@@ -160,15 +160,24 @@ mod windows {
                     {
                         return Err(invalid("Ярлык находится вне меню «Пуск»"));
                     }
-                    return Ok(());
+                    return Ok(meta);
                 }
             }
         }
         Err(invalid("Ярлык находится вне меню «Пуск»"))
     }
 
-    pub fn launch_shortcut(path: &Path) -> io::Result<()> {
-        checked_shortcut(path)?;
+    pub fn launch_shortcut(
+        path: &Path,
+        expected: &crate::catalog::ShortcutStamp,
+    ) -> io::Result<()> {
+        let meta = checked_shortcut(path)?;
+        if crate::catalog::ShortcutStamp::from(&meta) != *expected {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Ярлык изменился. Выберите приложение ещё раз.",
+            ));
+        }
         let file = wide(path.as_os_str())?;
         // A Shell handler can require COM on the initiating worker. Pair every
         // successful initialization (including S_FALSE) on this same thread.
@@ -449,7 +458,7 @@ pub fn start_menu_roots() -> Vec<PathBuf> {
 }
 
 #[cfg(not(windows))]
-pub fn launch_shortcut(_path: &Path) -> io::Result<()> {
+pub fn launch_shortcut(_path: &Path, _expected: &crate::catalog::ShortcutStamp) -> io::Result<()> {
     Err(windows_only())
 }
 

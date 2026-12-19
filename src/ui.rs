@@ -1,6 +1,6 @@
 use crate::{
     apps_folder,
-    catalog::{self, Entry, Matches},
+    catalog::{self, Entry, Matches, Target},
     platform,
     prefs::{self, Preferences},
     supervised::Protocol,
@@ -13,7 +13,12 @@ use native_ui::{
     },
 };
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const MARK: &[u8] = include_bytes!("../assets/native-mark.svg");
 const TRIGGER: f32 = 52.;
@@ -22,6 +27,14 @@ const PANEL_H: f32 = 594.;
 const PIN_COLS: usize = 6;
 const ICON_CACHE_SIZE: usize = 64;
 const ICONS_PER_BATCH: usize = 24;
+const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(120);
+const SNAPSHOT_MAX_APPS: usize = 4_096;
+const SNAPSHOT_MAX_TEXT_BYTES: usize = 2 * 1_024 * 1_024;
+
+fn install_start_catalog(cx: &mut App) {
+    let catalog = cx.new(|_| StartCatalog::default());
+    cx.set_global(StartCatalogHandle(catalog));
+}
 
 fn row() -> Div {
     div().flex().min_w_0().items_center()
@@ -77,6 +90,7 @@ pub fn run_session(supervised: bool) -> std::process::ExitCode {
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             init(Profile::DEFAULT, cx);
+            install_start_catalog(cx);
             let (tx, rx) = async_channel::bounded(1);
             if let Some(protocol) = session_protocol.as_ref() {
                 cx.set_global(protocol.clone());
@@ -178,6 +192,7 @@ pub fn run_session(supervised: bool) -> std::process::ExitCode {
 pub fn run() {
     gpui_platform::application().run(|cx| {
         init(Profile::DEFAULT, cx);
+        install_start_catalog(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -324,10 +339,10 @@ impl Render for LauncherHint {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Cmd {
-    Launch(usize),
-    Pin(usize),
+    Launch(Target),
+    Pin(Entry),
     Home,
     Hub,
     ToggleProvider,
@@ -335,8 +350,9 @@ enum Cmd {
     Quit,
 }
 
+#[derive(Clone)]
 struct Scan {
-    apps: Vec<Entry>,
+    apps: Arc<[Entry]>,
     prefs_file: Option<std::path::PathBuf>,
     prefs: Preferences,
     issue: Option<String>,
@@ -354,7 +370,7 @@ impl Scan {
             Err(e) => (None, Preferences::default(), issue(e)),
         };
         Self {
-            apps: apps_folder::discover(),
+            apps: apps_folder::discover().into(),
             prefs_file,
             prefs,
             issue: config_error,
@@ -364,15 +380,122 @@ impl Scan {
     }
 }
 
+struct StartCatalogHandle(Entity<StartCatalog>);
+impl Global for StartCatalogHandle {}
+
+#[derive(Default)]
+struct StartCatalog {
+    snapshot: Option<(Instant, Arc<Scan>)>,
+    refreshing: bool,
+    writing: bool,
+    refresh_after_write: bool,
+}
+
+enum CatalogEvent {
+    Refreshed(Arc<Scan>),
+    Saved(Result<Preferences, String>),
+}
+impl EventEmitter<CatalogEvent> for StartCatalog {}
+
+impl StartCatalog {
+    fn warm(&mut self) -> Option<Arc<Scan>> {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() >= SNAPSHOT_MAX_AGE)
+        {
+            self.snapshot = None;
+        }
+        self.snapshot.as_ref().map(|(_, scan)| scan.clone())
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.writing {
+            self.refresh_after_write = true;
+            return;
+        }
+        if self.refreshing {
+            return;
+        }
+        self.refreshing = true;
+        let task = cx.background_spawn(async {
+            let data = Arc::new(Scan::run());
+            let bounded = data.apps.len() <= SNAPSHOT_MAX_APPS
+                && data
+                    .apps
+                    .iter()
+                    .map(|entry| {
+                        let target_len = match &entry.target {
+                            Target::Shortcut { path, .. } => path.as_os_str().len(),
+                            Target::Packaged(id) => id.len(),
+                        };
+                        entry.id.len()
+                            + entry.name.len()
+                            + target_len
+                            + entry.aliases.iter().map(String::len).sum::<usize>()
+                    })
+                    .sum::<usize>()
+                    <= SNAPSHOT_MAX_TEXT_BYTES;
+            (data, bounded)
+        });
+        cx.spawn(async move |entity, cx| {
+            let (data, bounded) = task.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.refreshing = false;
+                this.snapshot = bounded.then(|| (Instant::now(), data.clone()));
+                cx.emit(CatalogEvent::Refreshed(data));
+            });
+        })
+        .detach();
+    }
+
+    fn write(
+        &mut self,
+        path: std::path::PathBuf,
+        edit: impl FnOnce(&mut Preferences) -> io::Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.refreshing || self.writing {
+            return false;
+        }
+        self.writing = true;
+        let task = cx.background_spawn(async move {
+            let mut prefs = Preferences::load(&path)?;
+            edit(&mut prefs)?;
+            prefs.save(&path)?;
+            Ok::<_, io::Error>(prefs)
+        });
+        cx.spawn(async move |entity, cx| {
+            let result = task.await.map_err(|error| error.to_string());
+            let _ = entity.update(cx, |this, cx| {
+                this.writing = false;
+                if let Ok(prefs) = &result
+                    && let Some((_, data)) = &mut this.snapshot
+                {
+                    Arc::make_mut(data).prefs = prefs.clone();
+                }
+                cx.emit(CatalogEvent::Saved(result));
+                if std::mem::take(&mut this.refresh_after_write) {
+                    this.refresh(cx);
+                }
+            });
+        })
+        .detach();
+        true
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct IconKey {
-    id: String,
+    target: Target,
     pixels: i32,
 }
 type CachedIcon = (IconKey, Option<Arc<RenderImage>>);
 
 struct StartPanel {
-    data: Option<Scan>,
+    data: Option<Arc<Scan>>,
+    catalog: Entity<StartCatalog>,
+    fresh_settings: bool,
     query: Entity<InputState>,
     query_text: String,
     matches: Matches,
@@ -381,28 +504,49 @@ struct StartPanel {
     list_focus: FocusHandle,
     root_focus: FocusHandle,
     doing: bool,
+    saving: bool,
     issue: Option<String>,
     icons: VecDeque<CachedIcon>,
     loading_icons: bool,
     _subscription: Subscription,
+    _catalog_subscription: Subscription,
 }
 
 impl StartPanel {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
-        let v = Self::empty(w, cx);
-        let task = cx.background_spawn(async { Scan::run() });
-        cx.spawn_in(w, async move |entity, cx| {
-            let data = task.await;
-            let _ = entity.update_in(cx, |this, _, cx| {
-                this.receive(data);
+        let catalog = cx.global::<StartCatalogHandle>().0.clone();
+        let catalog_subscription =
+            cx.subscribe_in(&catalog, w, |this: &mut Self, _, event, _, cx| {
+                match event {
+                    CatalogEvent::Refreshed(data) => {
+                        this.fresh_settings = true;
+                        this.receive(data.clone());
+                    }
+                    CatalogEvent::Saved(result) => {
+                        let waiting = std::mem::take(&mut this.saving);
+                        if waiting {
+                            this.doing = false;
+                        }
+                        match result {
+                            Ok(prefs) => {
+                                if let Some(data) = &mut this.data {
+                                    Arc::make_mut(data).prefs = prefs.clone();
+                                }
+                            }
+                            Err(err) if waiting => {
+                                this.issue = Some(format!("Не удалось сохранить настройки. {err}"));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
                 cx.notify();
             });
-        })
-        .detach();
-        v
-    }
-
-    fn empty(w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let cached = catalog.update(cx, |store, cx| {
+            let cached = store.warm();
+            store.refresh(cx);
+            cached
+        });
         let query = cx.new(|cx| InputState::new("Поиск приложений", cx));
         let subscription = cx.subscribe_in(
             &query,
@@ -417,8 +561,10 @@ impl StartPanel {
             },
         );
         query.update(cx, |input, cx| input.focus(w, cx));
-        Self {
+        let mut panel = Self {
             data: None,
+            catalog,
+            fresh_settings: false,
             query,
             query_text: String::new(),
             matches: Matches::default(),
@@ -427,17 +573,49 @@ impl StartPanel {
             list_focus: cx.focus_handle().tab_stop(true),
             root_focus: cx.focus_handle(),
             doing: false,
+            saving: false,
             issue: None,
             icons: VecDeque::new(),
             loading_icons: false,
             _subscription: subscription,
+            _catalog_subscription: catalog_subscription,
+        };
+        if let Some(data) = cached {
+            panel.receive(data);
         }
+        panel
     }
 
-    fn receive(&mut self, mut data: Scan) {
-        self.issue = data.issue.take();
-        self.data = Some(data);
-        self.filter();
+    fn receive(&mut self, data: Arc<Scan>) {
+        // Refresh can complete between mouse-down and click. Keep the old row's
+        // identity and target; never let a newly inserted row take its place.
+        let previous = self.data.replace(data.clone());
+        if let Some(issue) = &data.issue {
+            self.issue = Some(issue.clone());
+        }
+        let Some(previous) = previous else {
+            self.filter();
+            return;
+        };
+        if previous.apps == data.apps {
+            return;
+        }
+        let selected = self
+            .selection
+            .and_then(|row| self.matches.get(row))
+            .and_then(|index| previous.apps.get(index));
+        let was_empty = self.matches.is_empty();
+        self.matches = catalog::matching(&data.apps, &self.query_text);
+        self.selection = match selected {
+            Some(selected) => self.matches.row_for(&data.apps, selected),
+            None if was_empty && !self.matches.is_empty() && !self.query_text.trim().is_empty() => {
+                Some(0)
+            }
+            None => None,
+        };
+        if let Some(new_row) = self.selection {
+            self.scroll.scroll_to_item(new_row, ScrollStrategy::Nearest);
+        }
     }
 
     fn filter(&mut self) {
@@ -483,7 +661,7 @@ impl StartPanel {
         let pixels = Self::icon_size(w);
         let mut requests = Vec::new();
         for app in apps.into_iter().filter_map(|i| data.apps.get(i)) {
-            let existing = |key: &IconKey| key.pixels == pixels && key.id == app.id;
+            let existing = |key: &IconKey| key.pixels == pixels && key.target == app.target;
             if let Some(index) = self.icons.iter().position(|(key, _)| existing(key)) {
                 if let Some(cached) = self.icons.remove(index) {
                     self.icons.push_back(cached);
@@ -495,7 +673,7 @@ impl StartPanel {
             }
             requests.push((
                 IconKey {
-                    id: app.id.clone(),
+                    target: app.target.clone(),
                     pixels,
                 },
                 app.target.clone(),
@@ -527,14 +705,19 @@ impl StartPanel {
         .detach();
     }
 
+    fn selected(&self) -> Option<&Entry> {
+        let index = self.matches.get(self.selection?)?;
+        self.data.as_ref()?.apps.get(index)
+    }
+
     fn launch_selected(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(i) = self.selection.and_then(|i| self.matches.get(i)) {
-            self.act(Cmd::Launch(i), w, cx);
+        if let Some(app) = self.selected() {
+            self.act(Cmd::Launch(app.target.clone()), w, cx);
         }
     }
 
     fn act(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
-        match cmd {
+        match &cmd {
             Cmd::Close => {
                 w.remove_window();
                 return;
@@ -552,48 +735,84 @@ impl StartPanel {
         if self.doing {
             return;
         }
-        // Keep both launching and persistence off the window's input thread.
-        let mut settings = d.prefs.clone();
-        let store = d.prefs_file.clone();
-        let target = match cmd {
-            Cmd::Launch(i) => d.apps.get(i).map(|a| a.target.clone()),
-            _ => None,
-        };
-        match cmd {
-            Cmd::Pin(i) => {
-                let Some(entry) = d.apps.get(i) else { return };
-                if settings.pins.iter().any(|id| entry.matches_pin(id)) {
-                    settings.pins.retain(|id| !entry.matches_pin(id));
-                } else if !settings.toggle_pin(&entry.id) {
-                    self.issue = Some("Можно закрепить до 12 приложений.".into());
-                    cx.notify();
-                    return;
+        if matches!(&cmd, Cmd::Pin(_) | Cmd::ToggleProvider) {
+            if !self.fresh_settings {
+                return;
+            }
+            let Some(path) = d.prefs_file.clone() else {
+                return;
+            };
+            let prefer_path = !d.prefs.use_path;
+            if matches!(&cmd, Cmd::ToggleProvider) && !d.path_available && prefer_path {
+                return;
+            }
+            let pinned = match &cmd {
+                Cmd::Pin(app) => {
+                    if !d
+                        .apps
+                        .iter()
+                        .any(|e| e.id == app.id && e.target == app.target)
+                    {
+                        return;
+                    }
+                    d.prefs.pins.iter().any(|id| app.matches_pin(id))
                 }
+                _ => false,
+            };
+            self.doing = self.catalog.update(cx, |store, cx| {
+                store.write(
+                    path,
+                    move |prefs| {
+                        match cmd {
+                            Cmd::Pin(app) if pinned => prefs.pins.retain(|id| !app.matches_pin(id)),
+                            Cmd::Pin(app) => {
+                                if !prefs.pins.iter().any(|id| app.matches_pin(id))
+                                    && !prefs.toggle_pin(&app.id)
+                                {
+                                    return Err(io::Error::other(
+                                        "Можно закрепить до 12 приложений.",
+                                    ));
+                                }
+                            }
+                            Cmd::ToggleProvider => prefs.use_path = prefer_path,
+                            _ => unreachable!(),
+                        }
+                        Ok(())
+                    },
+                    cx,
+                )
+            });
+            self.saving = self.doing;
+            if self.doing {
+                self.issue = None;
+                cx.notify();
             }
-            Cmd::ToggleProvider if d.path_available || settings.use_path => {
-                settings.use_path = !settings.use_path
-            }
-            Cmd::ToggleProvider => return,
-            Cmd::Hub if !d.hub_available => return,
-            _ => {}
+            return;
         }
+        if matches!(&cmd, Cmd::Hub) && !d.hub_available {
+            return;
+        }
+        // A refresh can replace a row between its last paint and an input event.
+        // Reject it if the exact target in that row is no longer in the list.
+        if let Cmd::Launch(target) = &cmd
+            && !d.apps.iter().any(|app| app.target == *target)
+        {
+            return;
+        }
+        let prefs_file = d.prefs_file.clone();
         self.doing = true;
         self.issue = None;
+        let launching = matches!(cmd, Cmd::Launch(_));
         let task = cx.background_spawn(async move {
-            use std::io;
             match cmd {
-                Cmd::Launch(_) => {
-                    apps_folder::launch(target.as_ref().ok_or(io::ErrorKind::NotFound)?)
-                        .map(|_| None)
+                Cmd::Launch(target) => apps_folder::launch(&target),
+                Cmd::Home => {
+                    let prefer_path = prefs_file
+                        .and_then(|file| Preferences::load(&file).ok())
+                        .is_some_and(|prefs| prefs.use_path);
+                    platform::open_home(prefer_path).map(|_| ())
                 }
-                Cmd::Home => platform::open_home(settings.use_path).map(|_| None),
-                Cmd::Hub => platform::launch_hub().map(|_| None),
-                Cmd::Pin(_) | Cmd::ToggleProvider => {
-                    let store = store.ok_or_else(|| {
-                        io::Error::other("Файл настроек недоступен. Он не был изменён.")
-                    })?;
-                    settings.save(&store).map(|_| Some(settings))
-                }
+                Cmd::Hub => platform::launch_hub(),
                 _ => unreachable!(),
             }
         });
@@ -602,13 +821,15 @@ impl StartPanel {
             let _ = window.update_in(cx, |this, w, cx| {
                 this.doing = false;
                 match result {
-                    Ok(None) => w.remove_window(),
-                    Ok(Some(prefs)) => {
-                        if let Some(d) = &mut this.data {
-                            d.prefs = prefs;
+                    Ok(()) => w.remove_window(),
+                    Err(err) => {
+                        this.issue = Some(format!("Не удалось выполнить действие. {err}"));
+                        if launching && err.kind() == io::ErrorKind::NotFound {
+                            this.selection = None;
+                            this.fresh_settings = false;
+                            this.catalog.update(cx, |store, cx| store.refresh(cx));
                         }
                     }
-                    Err(err) => this.issue = Some(format!("Не удалось выполнить действие. {err}")),
                 }
                 cx.notify();
             });
@@ -664,9 +885,9 @@ impl StartPanel {
             cx.stop_propagation();
         } else if modifiers.control
             && k == "p"
-            && let Some(i) = self.selection.and_then(|i| self.matches.get(i))
+            && let Some(app) = self.selected().cloned()
         {
-            self.act(Cmd::Pin(i), w, cx);
+            self.act(Cmd::Pin(app), w, cx);
             cx.stop_propagation();
         }
     }
@@ -689,7 +910,7 @@ impl StartPanel {
         let found = self
             .icons
             .iter()
-            .find(|(key, _)| key.pixels == pixels && app.id == key.id);
+            .find(|(key, _)| key.pixels == pixels && app.target == key.target);
         let mut frame = row().size(px(dip)).flex_shrink_0().justify_center();
         if let Some((_, Some(image))) = found {
             frame = frame.child(
@@ -716,8 +937,8 @@ impl StartPanel {
         Button::new(id, text)
             .kind(ButtonKind::Toolbar)
             .icon(icon)
-            .disabled(self.doing)
-            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+            .disabled(self.doing || (matches!(cmd, Cmd::ToggleProvider) && !self.fresh_settings))
+            .on_click(cx.listener(move |this, _, w, cx| this.act(cmd.clone(), w, cx)))
     }
 
     fn rows(
@@ -738,9 +959,11 @@ impl StartPanel {
                 let i = self.matches.get(row_index)?;
                 let app = data.apps.get(i)?;
                 let pinned = data.prefs.pins.iter().any(|id| app.matches_pin(id));
+                let target = app.target.clone();
+                let pin_app = app.clone();
                 Some(
                     row()
-                        .id(("app", i))
+                        .id(SharedString::from(format!("app:{}", app.id)))
                         .w_full()
                         .h(px(36.))
                         .gap(px(9.))
@@ -755,7 +978,7 @@ impl StartPanel {
                         .child(div().min_w_0().flex_1().truncate().child(app.name.clone()))
                         .child(
                             IconButton::new(
-                                ("pin", i),
+                                SharedString::from(format!("pin:{}", app.id)),
                                 if pinned { Icon::PinOff } else { Icon::Pin },
                                 if pinned {
                                     "Открепить"
@@ -764,17 +987,16 @@ impl StartPanel {
                                 },
                             )
                             .selected(pinned)
-                            .disabled(self.doing)
+                            .disabled(self.doing || !self.fresh_settings)
                             .on_click(cx.listener(
                                 move |this, _, w, cx| {
                                     cx.stop_propagation();
-                                    this.act(Cmd::Pin(i), w, cx);
+                                    this.act(Cmd::Pin(pin_app.clone()), w, cx);
                                 },
                             )),
                         )
                         .on_click(cx.listener(move |this, _, w, cx| {
-                            this.selection = Some(row_index);
-                            this.act(Cmd::Launch(i), w, cx);
+                            this.act(Cmd::Launch(target.clone()), w, cx);
                         })),
                 )
             })
@@ -789,13 +1011,14 @@ impl StartPanel {
                 let mut line = row().w_full().h(px(67.));
                 for &i in entries {
                     let app = &data.apps[i];
+                    let target = app.target.clone();
                     line = line.child(
                         stack()
                             .w(relative(1.0 / PIN_COLS as f32))
                             .h_full()
                             .items_center()
                             .justify_center()
-                            .id(("pinned-app", i))
+                            .id(SharedString::from(format!("pinned-app:{}", app.id)))
                             .rounded(px(6.))
                             .gap(px(6.))
                             .px(px(4.))
@@ -809,9 +1032,9 @@ impl StartPanel {
                                     .truncate()
                                     .child(app.name.clone()),
                             )
-                            .on_click(
-                                cx.listener(move |this, _, w, cx| this.act(Cmd::Launch(i), w, cx)),
-                            ),
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.act(Cmd::Launch(target.clone()), w, cx)
+                            })),
                     );
                 }
                 grid = grid.child(line);

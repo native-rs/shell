@@ -5,7 +5,7 @@ use std::path::PathBuf;
 const MAX_ENTRIES: usize = 16_384;
 const MAX_DEPTH: usize = 12;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub id: String,
     pub name: String,
@@ -13,10 +13,29 @@ pub struct Entry {
     pub aliases: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    Shortcut(PathBuf),
+    Shortcut { path: PathBuf, stamp: ShortcutStamp },
     Packaged(String),
+}
+
+/// Detect normal removal, replacement, or editing of the selected .lnk while a
+/// catalog snapshot is on screen. This is not a content signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutStamp {
+    len: u64,
+    created: Option<std::time::SystemTime>,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl From<&Metadata> for ShortcutStamp {
+    fn from(meta: &Metadata) -> Self {
+        Self {
+            len: meta.len(),
+            created: meta.created().ok(),
+            modified: meta.modified().ok(),
+        }
+    }
 }
 
 impl Entry {
@@ -60,7 +79,7 @@ pub fn reconcile(
     }
     if !apps.is_empty() {
         links.retain(|entry| {
-            let Target::Shortcut(path) = &entry.target else {
+            let Target::Shortcut { path, .. } = &entry.target else {
                 return true;
             };
             let Some(key) = link_aumid(path).and_then(|id| package_key(&id)) else {
@@ -172,7 +191,10 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Entry> {
                     items.push(Entry {
                         id: format!("{root_key}:{relative}"),
                         name: name.into(),
-                        target: Target::Shortcut(path),
+                        target: Target::Shortcut {
+                            path,
+                            stamp: ShortcutStamp::from(&meta),
+                        },
                         aliases: Vec::new(),
                     });
                 }
@@ -207,6 +229,14 @@ impl Matches {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn row_for(&self, items: &[Entry], selected: &Entry) -> Option<usize> {
+        (0..self.len()).find(|&row| {
+            self.get(row)
+                .and_then(|index| items.get(index))
+                .is_some_and(|app| app.id == selected.id && app.target == selected.target)
+        })
     }
 
     pub fn get(&self, row: usize) -> Option<usize> {
@@ -246,12 +276,59 @@ pub fn matching(items: &[Entry], query: &str) -> Matches {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shortcut(path: impl Into<PathBuf>) -> Target {
+        Target::Shortcut {
+            path: path.into(),
+            stamp: ShortcutStamp {
+                len: 0,
+                created: None,
+                modified: None,
+            },
+        }
+    }
+    #[test]
+    fn refreshed_rows_keep_the_same_shortcut_or_clear_the_selection() {
+        let entry = |name: &str| Entry {
+            id: name.into(),
+            name: name.into(),
+            target: shortcut(format!("{name}.lnk")),
+            aliases: Vec::new(),
+        };
+        let selected = entry("Заметки");
+        let mut apps = vec![
+            entry("Архив Заметки"),
+            selected.clone(),
+            entry("Заметки Плюс"),
+        ];
+        let matches = matching(&apps, "Заметки");
+        assert_eq!(matches.row_for(&apps, &selected), Some(0));
+        let Target::Shortcut { stamp, .. } = &mut apps[1].target else {
+            unreachable!()
+        };
+        stamp.len = 100;
+        assert_eq!(
+            matches.row_for(&apps, &selected),
+            None,
+            "same name/path, changed .lnk"
+        );
+        apps.remove(1);
+        assert_eq!(
+            matching(&apps, "Заметки").row_for(&apps, &selected),
+            None,
+            "never select a different row"
+        );
+        let added = entry("Альфа");
+        let updated = vec![added, selected.clone()];
+        assert_eq!(matching(&updated, "").row_for(&updated, &selected), Some(1));
+    }
+
     #[test]
     fn unicode_case_insensitive_search() {
         let e = Entry {
             id: "1".into(),
             name: "Новый Блокнот".into(),
-            target: Target::Shortcut(PathBuf::new()),
+            target: shortcut(PathBuf::new()),
             aliases: Vec::new(),
         };
         let rows = matching(&[e], "  БЛОК  НОВ ");
@@ -267,7 +344,7 @@ mod tests {
             .map(|name| Entry {
                 id: name.into(),
                 name: name.into(),
-                target: Target::Shortcut(PathBuf::new()),
+                target: shortcut(PathBuf::new()),
                 aliases: Vec::new(),
             })
             .collect();
@@ -304,7 +381,7 @@ mod tests {
         .map(|(i, name)| Entry {
             id: i.to_string(),
             name: name.into(),
-            target: Target::Shortcut(PathBuf::from(i.to_string())),
+            target: shortcut(i.to_string()),
             aliases: Vec::new(),
         })
         .collect();
@@ -340,7 +417,7 @@ mod tests {
         assert!(
             items
                 .iter()
-                .all(|e| matches!(&e.target, Target::Shortcut(path) if path.is_absolute()))
+                .all(|e| matches!(&e.target, Target::Shortcut { path, .. } if path.is_absolute()))
         );
         let other_order = discover(&[empty, root]);
         assert_eq!(
@@ -353,7 +430,7 @@ mod tests {
         let link = |id: &str| Entry {
             id: id.into(),
             name: "Калькулятор".into(),
-            target: Target::Shortcut(PathBuf::from(id)),
+            target: shortcut(id),
             aliases: Vec::new(),
         };
         let merged = reconcile(
