@@ -33,7 +33,7 @@ public static class ActionSmoke {
     public static IntPtr ActualWindow(uint pid,string clazz,string title){
         IntPtr found=IntPtr.Zero;int count=0;
         EnumWindows((h,p)=>{if(Owner(h)==pid && IsWindowVisible(h) &&
-            (clazz==null || Class(h)==clazz) && (title==null || Title(h)==title)) {++count;found=h;} return true;},IntPtr.Zero);
+            (string.IsNullOrEmpty(clazz) || Class(h)==clazz) && (string.IsNullOrEmpty(title) || Title(h)==title)) {++count;found=h;} return true;},IntPtr.Zero);
         return count==1?found:IntPtr.Zero;
     }
     public static bool Click(IntPtr hwnd,uint process,int x,int y){
@@ -54,7 +54,7 @@ $out=(New-Item -ItemType Directory -Force -Path $Output).FullName
 $bounds=(New-Item -ItemType Directory -Force -Path (Join-Path $out 'bounds')).FullName
 $env:NATIVE_SHELL_ACTION_QA=$bounds
 $arp='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\native.Run.Preview_is1'
-$root=Join-Path $env:LOCALAPPDATA 'Programs/native/Run Preview'
+$root=Join-Path $env:LOCALAPPDATA 'Programs\native\Run Preview'
 $runExe=Join-Path $root 'Run.exe'
 $uninstaller=Join-Path $root 'Uninstall.exe'
 $catalog=Join-Path $env:LOCALAPPDATA 'native/components'
@@ -103,8 +103,10 @@ function Frame([string]$Name) {
     $file=Join-Path $bounds "$Name.bounds"
     Wait-For "$Name control bound" {
         if (Test-Path -LiteralPath $file) {
-            $v=(Get-Content -LiteralPath $file -Raw).Trim() -split ' '
-            if ($v.Length -eq 3) { return [pscustomobject]@{x=[int]$v[0];y=[int]$v[1];enabled=[bool]::Parse($v[2])} }
+            $raw=Get-Content -LiteralPath $file -Raw
+            if ($raw -match '^(\d+) (\d+) (true|false)$') {
+                return [pscustomobject]@{x=[int]$Matches[1];y=[int]$Matches[2];enabled=[bool]::Parse($Matches[3])}
+            }
         }
     }
 }
@@ -141,7 +143,7 @@ function Native-Run([IntPtr]$Panel,[string]$Name) {
         $list=@(Get-Process -Name Run -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $runExe })
         if ($list.Count -eq 1) { return $list[0] }
     }
-    $win=Wait-For 'actual installed Run window' { [ActionSmoke]::ActualWindow($run.Id,$null,$null) }
+    $win=Wait-For 'actual installed Run window' { [ActionSmoke]::ActualWindow($run.Id,$null,'native. / Run') }
     if ([ActionSmoke]::ActualWindow($explorer,'#32770','Run') -ne [IntPtr]::Zero -or
         [ActionSmoke]::ActualWindow($proc.Id,'#32770','Run') -ne [IntPtr]::Zero) { throw 'Both handlers opened.' }
     Screenshot $win $Name
@@ -151,6 +153,33 @@ function Native-Run([IntPtr]$Panel,[string]$Name) {
 }
 $before=Stock-Receipt
 $fixture=Join-Path $env:RUNNER_TEMP 'native-run-0.2.2-exact.exe'
+$pathFixture=Join-Path $env:RUNNER_TEMP 'native-path-0.3.73-exact.exe'
+$pathArp='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\native.Path.Rebuilt.Preview_is1'
+$pathRoot=Join-Path $env:LOCALAPPDATA 'Programs\native Path Rebuilt Preview'
+$pathExe=Join-Path $pathRoot 'current\Path.exe'
+$pathUninstall=Join-Path $pathRoot 'Uninstall.exe'
+$pathOff=Join-Path $catalog 'native.path.off'
+$pathMarker=Join-Path $catalog 'native.path.path'
+$pathProc=$null
+foreach ($owned in $pathArp,$pathRoot,$pathMarker,$pathOff) { if (Test-Path -LiteralPath $owned) { throw "Expected empty Path fixture: $owned" } }
+$docs=[Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
+if (![IO.Directory]::Exists($docs)) { [void][IO.Directory]::CreateDirectory($docs) }
+$stockAutomation=New-Object -ComObject Shell.Application
+function Windows-Documents([IntPtr]$Panel,[string]$Name) {
+    Click-Control $Panel 'documents'
+    $win=Wait-For 'genuine Explorer window for the configured Documents folder' {
+        foreach ($w in @($stockAutomation.Windows())) {
+            $url=$w.LocationURL
+            if (!$url -or !$url.StartsWith('file:',[StringComparison]::OrdinalIgnoreCase)) { continue }
+            $h=[IntPtr]::new([int64]$w.HWND)
+            if ([ActionSmoke]::Owner($h) -eq $explorer -and [ActionSmoke]::Class($h) -ceq 'CabinetWClass'
+                -and [uri]::new($url).LocalPath.TrimEnd('\') -ieq $docs.TrimEnd('\')) { return $h }
+        }
+    }
+    Screenshot $win $Name
+    Close-Window $win $explorer
+    $null=Wait-For 'Shell closes the Documents menu' { ![TaskbarSmoke]::IsWindow($Panel) }
+}
 try {
     $proc=Start-Process -FilePath $exe -PassThru
     $bar=Wait-For 'actual Shell bar' { if ($proc.HasExited) { throw "Shell exited: $($proc.ExitCode)" }; [TaskbarSmoke]::Preview($proc.Id) }
@@ -206,6 +235,38 @@ try {
     if ((Get-Content -LiteralPath $routes -Raw | ConvertFrom-Json).run -cne 'native' -or (Test-Path -LiteralPath $settings)) { throw 'Unexpected state changes when removing the provider.' }
     Checkpoint 'removed_run_falls_back_and_old_settings_are_not_modified'
 
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/native-rs/path/releases/download/v0.3.73/Path-Rebuilt-Preview-Setup-0.3.73.exe' -OutFile $pathFixture
+    $results.path_setup_sha256=(Get-FileHash -LiteralPath $pathFixture -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($results.path_setup_sha256 -cne '7d43118df2eee814a4b2ec330c0e2e70a16efa4e64d85fd4f74e8629e08702cd') { throw 'Unexpected Path release bytes.' }
+    $installed=Start-Process -FilePath $pathFixture -ArgumentList '/silent' -PassThru -Wait
+    if ($installed.ExitCode -ne 0 -or (Get-ItemProperty -LiteralPath $pathArp).DisplayVersion -cne '0.3.73' -or
+        (Get-Content -LiteralPath $pathMarker -Raw).Trim() -ine $pathExe -or (Stock-Receipt) -cne $before) { throw 'Released .3.73 did not install while preserving system routes.' }
+    $panel=Open-Panel
+    Windows-Documents $panel '10-documents-windows-default'
+    Checkpoint 'installed_path_still_uses_windows_by_default'
+    $panel=Open-Panel
+    Click-Control $panel 'route-settings'
+    Click-Control $panel 'folders-path'
+    $null=Wait-For 'Path choice persisted' { (Test-Path -LiteralPath $settings) -and (Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json).use_path }
+    Click-Control $panel 'back-from-routes'
+    Click-Control $panel 'documents'
+    $pathProc=Wait-For 'released Path received this Documents path' {
+        foreach ($p in @(Get-Process -Name Path -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $pathExe })) {
+            $cmd=(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($p.Id)").CommandLine
+            if ($cmd -and $cmd.IndexOf($docs,[StringComparison]::OrdinalIgnoreCase) -ge 0 -and $p.MainWindowHandle -ne [IntPtr]::Zero) { return $p }
+        }
+    }
+    Screenshot $pathProc.MainWindowHandle '11-documents-in-released-path'
+    Close-Window $pathProc.MainWindowHandle $pathProc.Id
+    if (!$pathProc.WaitForExit(3000) -and $pathProc.Path -ieq $pathExe) { Stop-Process -Id $pathProc.Id; $null=$pathProc.WaitForExit(6000) }
+    Checkpoint 'path_opt_in_opened_exact_released_path_with_documents'
+    $panel=Open-Panel
+    $null=Frame 'documents'
+    New-Item -ItemType File -Path $pathOff | Out-Null
+    Windows-Documents $panel '12-documents-windows-path-disabled'
+    if ((Get-Content -LiteralPath $routes -Raw | ConvertFrom-Json).run -cne 'native') { throw 'Path choice changed the independent Run preference.' }
+    Checkpoint 'path_off_falls_back_without_altering_run_choice'
+
     if ([TaskbarSmoke]::GetShellWindow() -ne $stock -or [TaskbarSmoke]::StockTaskbar() -ne $tray -or
         [TaskbarSmoke]::Owner($stock) -ne $explorer -or (Stock-Receipt) -cne $before) { throw 'Explorer or stock Windows routes changed.' }
     Checkpoint 'stock_explorer_taskbar_logon_and_folders_untouched'
@@ -216,6 +277,9 @@ try {
     }
     if (Test-Path -LiteralPath $disabled) { Remove-Item -LiteralPath $disabled }
     if (Test-Path -LiteralPath $uninstaller) { Start-Process -FilePath $uninstaller -ArgumentList '/silent' -Wait }
+    if (Test-Path -LiteralPath $pathOff) { Remove-Item -LiteralPath $pathOff }
+    if ($pathProc -and !$pathProc.HasExited -and $pathProc.Path -ieq $pathExe) { Stop-Process -Id $pathProc.Id }
+    if (Test-Path -LiteralPath $pathUninstall) { Start-Process -FilePath $pathUninstall -ArgumentList '/silent' -Wait }
     [TaskbarSmoke]::RestoreCursor()
 }
 $results | ConvertTo-Json -Depth 6
