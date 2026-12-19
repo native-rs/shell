@@ -1,0 +1,63 @@
+name: Real Start search with two spaces
+on:
+  push:
+    branches: [qa/start-search-whitespace-062]
+permissions:
+  contents: read
+jobs:
+  keyboard:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/start-search-whitespace-062'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [baseline, candidate]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Confirm exact production source
+        shell: pwsh
+        run: |
+          if($env:RUNNER_ENVIRONMENT -ne 'github-hosted'){ throw 'Disposable runner required' }
+          git diff --exit-code eb7965f22c17c09576f2b01d7662c193e987e427 HEAD -- src assets vendor Cargo.lock Cargo.toml build.rs rust-toolchain.toml
+          if ($LASTEXITCODE) {throw 'App source differs from review'}
+      - name: Install public Shell 0.1.2
+        if: matrix.version == 'baseline'
+        shell: pwsh
+        run: |
+          $p=Join-Path $env:RUNNER_TEMP 'ShellSetup-0.1.2-x64.exe'
+          Invoke-WebRequest 'https://github.com/native-rs/shell/releases/download/v0.1.2/ShellSetup-0.1.2-x64.exe' -OutFile $p
+          if((Get-FileHash $p).Hash.ToLowerInvariant() -cne '6a051008861aea057ac462405972177c6a20c005dada747bd500ba88d009e317'){throw 'Baseline setup mismatch'}
+          $r=Start-Process $p -ArgumentList '/silent' -Wait -PassThru
+          if($r.ExitCode){throw 'Install failed'}
+          $exe=Join-Path $env:LOCALAPPDATA 'Programs/native/Shell/Shell.exe'
+          if(!(Test-Path $exe -PathType Leaf)){throw 'Missing installed Shell'}
+          "QA_EXE=$exe" >> $env:GITHUB_ENV
+      - name: Build exact candidate
+        if: matrix.version == 'candidate'
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          cargo test --release --locked --bin Shell
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          cargo build --release --locked --bin Shell
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          "QA_EXE=$pwd/target/release/Shell.exe" >> $env:GITHUB_ENV
+      - name: Click the real Start mark and press Enter in four searches
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          pwsh -NoLogo -NoProfile -STA -File scripts/qa/whitespace-start.ps1 -Mode ${{ matrix.version }} -Exe $env:QA_EXE -Output evidence
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          Get-Content evidence/actual.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: start-whitespace-${{ matrix.version }}
+          path: evidence/
+          retention-days: 7
+          if-no-files-found: warn
