@@ -815,11 +815,20 @@ impl StartPanel {
             .flex_1()
             .min_h_0()
             .px(px(24.))
-            .pt(px(16.))
-            .gap(px(16.))
+            .py(px(12.))
+            .gap(px(10.))
             .id("shell-actions-page")
             .overflow_y_scroll();
-        let wrap = |page| stack().flex_1().min_h_0().child(page);
+        let wrap = |page| {
+            stack()
+                .h(px(268.))
+                .max_h(relative(0.55))
+                .min_h_0()
+                .flex_shrink_0()
+                .border_t_1()
+                .border_color(gpui_rgb(c.rule))
+                .child(page)
+        };
         let Some(d) = &self.data else {
             return wrap(page.child("Читаем параметры…"));
         };
@@ -845,7 +854,7 @@ impl StartPanel {
                 } else { "Run ищет приложения и команды native. Для произвольных команд есть окно Windows." }))
                 .child(pair().child(self.provider_choice("run-windows", "Windows", Cmd::SelectRun(RunChoice::Windows), (d.routes.run == RunChoice::Windows, d.routes_file.is_some()), cx))
                             .child(self.provider_choice("run-native", "Run", Cmd::SelectRun(RunChoice::Native), (d.routes.run == RunChoice::Native, d.run_available && d.routes_file.is_some()), cx)))
-                .child(self.action("open-windows-run", "Открыть окно Windows", Icon::Open, Cmd::WindowsRun, cx))))
+                .child(row().child(self.action("open-windows-run", "Открыть окно Windows", Icon::Open, Cmd::WindowsRun, cx)))))
     }
 
     fn rows(
@@ -1100,11 +1109,6 @@ impl Render for StartPanel {
                 IconButton::new("exit-shell", Icon::SignOut, "Выход из Shell")
                     .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Quit, w, cx))),
             );
-        let content = if self.show_routes {
-            self.routes(cx)
-        } else {
-            body
-        };
         stack()
             .size_full()
             .rounded(px(8.))
@@ -1118,7 +1122,8 @@ impl Render for StartPanel {
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(|this, e, w, cx| this.keys(e, w, cx)))
             .child(header)
-            .child(content)
+            .child(body)
+            .when(self.show_routes, |d| d.child(self.routes(cx)))
             .when_some(self.issue.as_ref(), |el, issue| {
                 el.child(
                     div()
