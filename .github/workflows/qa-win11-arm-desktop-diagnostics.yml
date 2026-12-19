@@ -1,0 +1,24 @@
+name: Check actual Windows 11 ARM desktop capabilities
+on:
+  push:
+    branches: [qa/win11-arm-desktop-diagnostics]
+permissions:
+  contents: read
+jobs:
+  inspect-hosted-fixture:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/win11-arm-desktop-diagnostics'
+    runs-on: windows-11-arm
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Read exact edition, stock Explorer, current input desktop and optional Shell Launcher state
+        shell: pwsh
+        run: pwsh -NoLogo -NoProfile -STA -File ./scripts/qa/win11-arm-desktop-diagnostics.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: win11-arm-desktop-diagnostics
+          path: '${{ runner.temp }}/native-win11-arm-desktop.json'
+          if-no-files-found: error
+          retention-days: 7
