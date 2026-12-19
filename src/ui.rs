@@ -821,7 +821,7 @@ impl StartPanel {
             .overflow_y_scroll();
         let wrap = |page| {
             stack()
-                .h(px(268.))
+                .h(px(290.))
                 .max_h(relative(0.55))
                 .min_h_0()
                 .flex_shrink_0()
