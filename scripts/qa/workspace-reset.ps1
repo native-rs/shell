@@ -49,8 +49,8 @@ function Stock-Receipt {
     [ordered]@{
         desktop=$desktop.ToInt64();taskbar=$taskbar.ToInt64();explorer_pid=$p;taskbar_pid=$b
         work=@($win.Left,$win.Top,$win.Right,$win.Bottom)
-        machine_shell=(Get-ItemPropertyValue -LiteralPath "HKLM:\$hk" -Name Shell -ErrorAction SilentlyContinue)
-        user_shell=(Get-ItemPropertyValue -LiteralPath "HKCU:\$hk" -Name Shell -ErrorAction SilentlyContinue)
+        machine_shell=[Microsoft.Win32.Registry]::GetValue("HKEY_LOCAL_MACHINE\$hk",'Shell',$null)
+        user_shell=[Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$hk",'Shell',$null)
     }
 }
 $before=Stock-Receipt
@@ -61,6 +61,8 @@ $stdout=Join-Path $env:RUNNER_TEMP 'native-workspace-test-stdout.txt'
 $bare=Start-Process -FilePath $Shell -ArgumentList '--supervised-workspace-preview' -RedirectStandardInput $stdin -RedirectStandardOutput $stdout -PassThru
 if (!$bare.WaitForExit(6000) -or $bare.ExitCode -ne 1) { throw 'Unowned preview unexpectedly ran without its guard.' }
 $proof.raw_entry_rejected=$true
+$proof | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $out 'workspace-proof.json') -Encoding utf8
+Write-Host 'PASS: standalone call with disk handles was rejected'
 for ($i=1; $i -le 2; $i++) {
     $journal=Join-Path $env:RUNNER_TEMP "native-workspace-journal-$i.json"
     $sentinel=Join-Path $env:RUNNER_TEMP "native-workspace-stock-sentinel-$i.txt"
@@ -88,6 +90,7 @@ for ($i=1; $i -le 2; $i++) {
         if ((Stock-Receipt | ConvertTo-Json -Compress) -cne ($before | ConvertTo-Json -Compress)) { throw 'Stock Windows changed during workspace start.' }
         Start-Sleep -Milliseconds 200
         Screenshot $workspace "workspace-$i"
+        Write-Host "PASS: cycle $i owns a real workspace and panel with untouched stock Explorer"
         if (![TaskbarSmoke]::ClickButton($bar,$owned.Id,'Пуск · Shell')) { throw 'No physical interaction with the owned panel.' }
         $popup=Wait-For 'real Start opened from the workspace panel' {
             $current=[TaskbarSmoke]::GetForegroundWindow()
@@ -96,6 +99,7 @@ for ($i=1; $i -le 2; $i++) {
             if ([TaskbarSmoke]::GetWindowRect($current,[ref]$r) -and ($r.Right-$r.Left) -ge 300 -and ($r.Bottom-$r.Top) -ge 230) { return $current }
         }
         Screenshot $popup "workspace-start-$i"
+        Write-Host "PASS: cycle $i opened its own Start by real click"
         # External reset: only the Process object created as $monitor above; not a
         # name/PID search, no signalling the Shell UI, no unrelated process kill.
         if ($monitor.HasExited -or $monitor.Path -ine $Guard) { throw 'Not our still-running guard.' }
@@ -107,6 +111,7 @@ for ($i=1; $i -le 2; $i++) {
         if ((Test-Path -LiteralPath $sentinel) -or (Stock-Receipt | ConvertTo-Json -Compress) -cne ($before | ConvertTo-Json -Compress)) { throw 'Stock Explorer changed or the synthetic fallback erroneously ran.' }
         $proof.reset_cycles += [ordered]@{cycle=$i;owned_pid=$owned.Id;owned_workspace=$workspace.ToInt64();owned_panel=$bar.ToInt64();owned_start=$popup.ToInt64();external_reset_ms=$ms;child_exit=$owned.ExitCode;stock_unchanged=$true;fallback_not_started=$true}
         $proof | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $out 'workspace-proof.json') -Encoding utf8
+        Write-Host "PASS: cycle $i external reset took $ms ms and left stock Windows unchanged"
     } finally {
         if (!$monitor.HasExited -and $monitor.Path -ieq $Guard) { $monitor.Kill(); $null=$monitor.WaitForExit(3000) }
     }
