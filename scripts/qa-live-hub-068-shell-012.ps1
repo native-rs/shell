@@ -1,4 +1,4 @@
-param()
+param([ValidateSet('0.6.8','0.6.9')][string]$HubVersion='0.6.9')
 $ExpectedShellHash = '6a051008861aea057ac462405972177c6a20c005dada747bd500ba88d009e317'
 $Live = $true
 $Case = 'shell'
@@ -35,12 +35,17 @@ function Fetch-Verified($Url,$File,$Sha) {
     Invoke-WebRequest -Uri $Url -OutFile $File
     if ((Get-FileHash -LiteralPath $File).Hash -ine $Sha) { throw "Wrong public fixture at $Url" }
 }
-$hubSetup=Join-Path $work 'Hub-Setup-0.6.8-x64.exe'
-Fetch-Verified 'https://github.com/native-rs/hub/releases/download/v0.6.8/Hub-Setup-0.6.8-x64.exe' $hubSetup 'bdc86681c65cad06e4aa63e10079724d6a1c5b349a7bd06a7a3696a40c8902d2'
+$expectedHub = @{
+    '0.6.8' = 'bdc86681c65cad06e4aa63e10079724d6a1c5b349a7bd06a7a3696a40c8902d2'
+    '0.6.9' = 'ff6fe9aa8d5547e2123a51cf2fc5b5ea7911c1ac18cfc611c4bbba1f6acec8f1'
+}
+$hubSetupName = "Hub-Setup-$HubVersion-x64.exe"
+$hubSetup=Join-Path $work $hubSetupName
+Fetch-Verified "https://github.com/native-rs/hub/releases/download/v$HubVersion/$hubSetupName" $hubSetup $expectedHub[$HubVersion]
 Run-Setup $hubSetup @('/VERYSILENT','/NORESTART','/SUPPRESSMSGBOXES')
 $hubKey = Get-ItemProperty -LiteralPath "$uninstall\native.Hub_is1"
 $hubExe = Join-Path $hubKey.InstallLocation 'Hub.exe'
-if ($hubKey.DisplayVersion -ne '0.6.8' -or !(Test-Path $hubExe)) { throw 'Expected shipping stable Hub 0.6.8.' }
+if ($hubKey.DisplayVersion -ne $HubVersion -or !(Test-Path $hubExe)) { throw "Expected shipping stable Hub $HubVersion." }
 $key="$uninstall\native.Shell_is1"
 $exe = Join-Path $env:LOCALAPPDATA 'Programs/native/Shell/Shell.exe'
 $marker=Join-Path $native 'components/native.shell.path'
@@ -230,7 +235,7 @@ try {
         (Get-Process -Name Shell -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })) {
         throw 'Session or installation survived removal, or Explorer changed.'
     }
-    @{shell=$ExpectedShellHash;hub=(Get-FileHash $hubExe).Hash;live=[bool]$Live;states=@(3,0,3,0);removed=$true;explorer=$original} |
+    @{shell=$ExpectedShellHash;hub=(Get-FileHash $hubExe).Hash;hub_version=$HubVersion;live=[bool]$Live;states=@(3,0,3,0);removed=$true;explorer=$original} |
         ConvertTo-Json | Set-Content (Join-Path $out 'proof.json')
 } catch {
     Screenshot 'failure'; throw
