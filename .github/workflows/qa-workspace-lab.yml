@@ -41,7 +41,7 @@ jobs:
         shell: pwsh
         timeout-minutes: 6
         run: |
-          $fixtures=@(Get-ChildItem lab-guard-source/target/debug/deps/owned_lifecycle-*.exe)
+          $fixtures=@(Get-ChildItem -LiteralPath 'lab-guard-source/target/debug' -Recurse -File -Filter 'owned_lifecycle-*.exe')
           if ($fixtures.Count -ne 1) { throw 'Expected a single synthetic recovery fixture.' }
           & pwsh -NoLogo -NoProfile -STA -File ./scripts/qa/workspace-reset.ps1 -Shell target/release/Shell.exe -Guard lab-guard-source/target/release/ShellGuard.exe -Fallback $fixtures[0].FullName -Output evidence
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
