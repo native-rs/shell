@@ -17,6 +17,7 @@ COMMIT = "cd804ada0594fdaa9b4719765e9ecaa10e5ecf0d"
 # Fingerprint of the untagged GitHub draft URL suffix. It identifies this
 # specific draft without treating any other draft with the same tag as eligible.
 DRAFT_FINGERPRINT = "269706c17984d57ca2af9d05d060fbf214784d26f3e626bfa33f5c0212ee8786"
+APPROVAL_PATH = "release-approvals/shell-v0.1.2.json"
 RUN = 50466211152
 PACKAGE = 17301646824
 PACKAGE_DIGEST = "a058ab064eba4c10eab96c0d9b447af5bdfbab5be4c98402825716338b24c696"
@@ -144,14 +145,57 @@ def verify_no_conflict():
             "The public Latest changed. Stop before replacing or superseding someone else's release.")
 
 
+def marker_confirmation():
+    # The handler is merged without this file. Only a separate, reviewed
+    # default-branch push that adds the exact versioned marker can authorize it.
+    with open(APPROVAL_PATH, encoding="utf-8") as file:
+        marker = json.load(file)
+    require(marker == {
+        "operation": "promote-existing-draft-as-latest",
+        "tag": TAG,
+        "source_commit": COMMIT,
+        "draft_fingerprint": DRAFT_FINGERPRINT,
+        "approved_windows_run": RUN,
+        "assets_sha256": {name: digest for name, (_, digest) in ASSETS.items()},
+    }, "The separate versioned release marker does not match the reviewed draft.")
+    with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as file:
+        push = json.load(file)
+    before, after = push.get("before", ""), push.get("after", "")
+    require(all(re.fullmatch(r"[0-9a-f]{40}", x) and x != "0"*40 for x in (before, after))
+            and before != after and after == os.environ.get("GITHUB_SHA"),
+            "The release marker was not added by an ordinary immutable main push.")
+    changed = api(f"compare/{before}...{after}")
+    require(changed.get("status") == "ahead"
+            and len(changed.get("files", [])) == 1
+            and changed["files"][0].get("filename") == APPROVAL_PATH
+            and changed["files"][0].get("status") == "added",
+            "The approval push must contain only the new versioned release marker.")
+    return TAG
+
+
+def enforce_main_lineage():
+    sha = os.environ.get("GITHUB_SHA", "")
+    require(re.fullmatch(r"[0-9a-f]{40}", sha) is not None, "Missing immutable main revision.")
+    require(api("branches/main").get("commit", {}).get("sha") == sha,
+            "The main branch advanced since approval, so no release will be published.")
+    compare = api(f"compare/{COMMIT}...{sha}")
+    require(compare.get("merge_base_commit", {}).get("sha") == COMMIT
+            and compare.get("status") in {"identical", "ahead"},
+            "The exact verified release source is not an ancestor of default-branch main.")
+
+
 def main():
     confirmation = os.environ.get("PUBLISH_CONFIRM_TAG", "")
     require(not confirmation or confirmation == TAG, f"Type {TAG} exactly to publish.")
     require(os.environ.get("GITHUB_REPOSITORY") == REPO,
             "Wrong repository; this cannot publish from a fork.")
-    require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    require(event in {"workflow_dispatch", "push"}
             and os.environ.get("GITHUB_REF") == "refs/heads/main",
-            "This workflow is manual from the reviewed default branch only.")
+            "Only explicit dispatch or a separate release marker on reviewed main is supported.")
+    if event == "push":
+        confirmation = marker_confirmation()
+    enforce_main_lineage()
     check_ci()
     listed = api("releases?per_page=100")
     matches = [r for r in listed if exact_draft(r)]
