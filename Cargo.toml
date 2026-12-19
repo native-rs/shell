@@ -14,6 +14,10 @@ publish = false
 name = "Shell"
 path = "src/main.rs"
 
+[features]
+# Non-production desktop mode, deliberately off in all existing installers.
+workspace-lab = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

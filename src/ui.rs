@@ -50,7 +50,7 @@ fn follow_theme(w: &mut Window) {
 
 /// One message pump, one visible taskbar and one lazily opened Start panel.
 /// No Explorer replacement, sign-in or system hotkey registration.
-pub fn run_session(supervised: bool) -> std::process::ExitCode {
+pub fn run_session(supervised: bool, workspace_preview: bool) -> std::process::ExitCode {
     let protocol = if supervised {
         match Protocol::connect() {
             Ok(protocol) => Some(protocol),
@@ -91,6 +91,12 @@ pub fn run_session(supervised: bool) -> std::process::ExitCode {
             };
             let healthy = observed.clone();
             healthy.set(true);
+            #[cfg(feature = "workspace-lab")]
+            if workspace_preview {
+                crate::workspace::open(cx, healthy.clone());
+            }
+            #[cfg(not(feature = "workspace-lab"))]
+            let _ = workspace_preview;
             if let Some(rx) = stop {
                 cx.spawn(async move |cx| {
                     if rx.recv().await.is_ok() {
