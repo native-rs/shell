@@ -18,7 +18,8 @@ s = s[:i] + '''        static OPEN: std::sync::atomic::AtomicUsize = std::sync::
         let qa_start = std::time::Instant::now();
 ''' + s[i:]
 if mode == 'base':
-    s = s.replace('let mut v = Self::empty(w, cx);', '''let mut v = Self::empty(w, cx);
+    assert s.count('let v = Self::empty(w, cx);') == 1
+    s = s.replace('let v = Self::empty(w, cx);', '''let mut v = Self::empty(w, cx);
         v.qa_n = qa_n;
         v.qa_start = qa_start;''', 1)
     s = s.replace('''            data: None,
@@ -66,4 +67,5 @@ impl StartPanel {
 }
 '''
 assert s.count('qa_first: false') == 1 and s.count('fn qa_dump') == 1
+assert 'v.qa_n = qa_n;' in s if mode == 'base' else 'qa_start, qa_n, qa_first: false' in s
 path.write_text(s, encoding='utf-8')

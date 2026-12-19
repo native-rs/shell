@@ -97,6 +97,7 @@ for ($group=0; $group -lt $plan.Length; $group++) {
         $test.Proc.Refresh()
         $results.app_windows += [ordered]@{group=$group; candidate=$candidateMode; samples=$samples; idle_cpu_ms=[math]::Round(($test.Proc.CPU-$cpu0)*1000,3); idle_elapsed_ms=$clock.Elapsed.TotalMilliseconds; closed_private_bytes=$test.Proc.PrivateMemorySize64; dpi=[TaskbarSmoke]::GetDpiForWindow($test.Bar)}
     } finally { Stop-Test $test }
+    $results | ConvertTo-Json -Depth 7 | Set-Content -LiteralPath (Join-Path $out 'results.json') -Encoding utf8
 }
 
 $wsh=New-Object -ComObject WScript.Shell
@@ -151,6 +152,7 @@ try {
         @($latest.apps | Where-Object { $_[0] -ceq 'NativeQAAdded' }).Count -ne 1 -or
         $latest.pins.Count -ne 1 -or $latest.pins[0] -cne $addedPlaceholder[0][1]) { throw 'Same popup missed add/remove or refreshed pins.' }
     Send-Text $h '{ESC}'
+    Start-Sleep -Milliseconds 120
     Screenshot $h (Join-Path $shellTest.Dir 'updated-pins.png')
     Send-Text $h 'NativeQAAdded{ENTER}'
     $null=Wait-For 'new actual shortcut launched' { Test-Path -LiteralPath $goodMarker }
