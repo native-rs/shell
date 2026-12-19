@@ -225,22 +225,42 @@ pub fn matching(items: &[Entry], query: &str) -> Matches {
     let tokens: Vec<_> = query.split_whitespace().collect();
     // Enter activates the first row. Keep the existing catalogue order within
     // each rank, but never let a similarly named helper displace an exact app.
+    let mut literal = Vec::new();
     let mut exact = Vec::new();
     let mut prefix = Vec::new();
     let mut contains = Vec::new();
     for (ix, app) in items.iter().enumerate() {
         let name = app.name.to_lowercase();
         if name == query {
-            exact.push(ix);
-        } else if name.starts_with(&query) {
-            prefix.push(ix);
-        } else if tokens.iter().all(|token| name.contains(token)) {
-            contains.push(ix);
+            // A literal match still wins if multiple titles differ only by spacing.
+            literal.push(ix);
+        } else if tokens.len() == 1 {
+            if name.starts_with(&query) {
+                prefix.push(ix);
+            } else if name.contains(&query) {
+                contains.push(ix);
+            }
+        } else {
+            // Compare words without allocating a normalised title for every app.
+            let (last, leading) = tokens.split_last().expect("nonblank search");
+            let mut words = name.split_whitespace();
+            let next = leading
+                .iter()
+                .all(|word| words.next() == Some(*word))
+                .then(|| words.next())
+                .flatten();
+            match next {
+                Some(word) if word == *last && words.next().is_none() => exact.push(ix),
+                Some(word) if word.starts_with(*last) => prefix.push(ix),
+                _ if tokens.iter().all(|token| name.contains(token)) => contains.push(ix),
+                _ => {}
+            }
         }
     }
-    exact.append(&mut prefix);
-    exact.append(&mut contains);
-    Matches::Filtered(exact)
+    literal.append(&mut exact);
+    literal.append(&mut prefix);
+    literal.append(&mut contains);
+    Matches::Filtered(literal)
 }
 
 #[cfg(test)]
@@ -317,6 +337,39 @@ mod tests {
         );
         assert_eq!(matching(&items, "плюс замет").get(0), Some(3));
         assert_eq!(matching(&items, "хив").get(0), Some(0));
+    }
+
+    #[test]
+    fn search_whitespace_preserves_literal_exact_prefix_and_contains_order() {
+        let items: Vec<_> = [
+            "000 Мои заметки",
+            "Мои заметки плюс",
+            "Мои заметки",
+            "Мои\u{a0}заметки",
+            "Мои   заметки",
+            "Мои заметкишоп",
+            "Заметки мои",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| Entry {
+            id: i.to_string(),
+            name: name.into(),
+            target: Target::Shortcut(PathBuf::from(i.to_string())),
+            aliases: Vec::new(),
+        })
+        .collect();
+        let indices = |q| {
+            let results = matching(&items, q);
+            (0..results.len())
+                .map(|r| results.get(r).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indices("  МОИ  заметки "), [2, 3, 4, 1, 5, 0, 6]);
+        assert_eq!(indices("Мои   заметки"), [4, 2, 3, 1, 5, 0, 6]);
+        assert_eq!(indices("МОИ\u{a0}ЗАМЕТКИ"), [3, 2, 4, 1, 5, 0, 6]);
+        assert_eq!(indices("мои\tзаме"), [1, 2, 3, 4, 5, 0, 6]);
+        assert_eq!(indices("заметки мои")[0], 6);
     }
 
     #[test]
