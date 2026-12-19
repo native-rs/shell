@@ -1,0 +1,31 @@
+name: Verify or promote the reviewed Shell 0.1.2 draft
+on:
+  workflow_dispatch:
+    inputs:
+      publish-confirm-tag:
+        description: "Leave empty to verify only. Type v0.1.2 to publish the verified draft as Latest."
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+concurrency:
+  group: shell-verified-draft-012
+  cancel-in-progress: false
+
+jobs:
+  verify-or-promote:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -B scripts/release-reviewed-draft.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_CONFIRM_TAG: ${{ inputs['publish-confirm-tag'] }}
