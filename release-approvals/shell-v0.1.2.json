@@ -1,0 +1,11 @@
+{
+  "operation": "promote-existing-draft-as-latest",
+  "tag": "v0.1.2",
+  "source_commit": "cd804ada0594fdaa9b4719765e9ecaa10e5ecf0d",
+  "draft_fingerprint": "269706c17984d57ca2af9d05d060fbf214784d26f3e626bfa33f5c0212ee8786",
+  "approved_windows_run": 50466211152,
+  "assets_sha256": {
+    "ShellSetup-0.1.2-x64.exe": "6a051008861aea057ac462405972177c6a20c005dada747bd500ba88d009e317",
+    "SHA256SUMS.txt": "2c0f73a6f7c5c843b32ad4b399d4f79b39fd3ff9d9f209f1b3a7c81787f6819b"
+  }
+}
