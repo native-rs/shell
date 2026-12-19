@@ -13,6 +13,12 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Parse the hosted runner's PowerShell fixture before compiling
+        shell: pwsh
+        run: |
+          $e = $null; $t = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path ./scripts/qa/shell-actions.ps1),[ref]$t,[ref]$e) | Out-Null
+          if ($e) { $e | Format-List; exit 1 }
       - run: python scripts/qa/action-bounds.py
       - run: cargo build --release --locked --bin Shell
       - name: Route the real Shell menu action through stock Windows and released Run

@@ -172,8 +172,8 @@ function Windows-Documents([IntPtr]$Panel,[string]$Name) {
             $url=$w.LocationURL
             if (!$url -or !$url.StartsWith('file:',[StringComparison]::OrdinalIgnoreCase)) { continue }
             $h=[IntPtr]::new([int64]$w.HWND)
-            if ([ActionSmoke]::Owner($h) -eq $explorer -and [ActionSmoke]::Class($h) -ceq 'CabinetWClass'
-                -and [uri]::new($url).LocalPath.TrimEnd('\') -ieq $docs.TrimEnd('\')) { return $h }
+            $locationMatches=[uri]::new($url).LocalPath.TrimEnd('\') -ieq $docs.TrimEnd('\')
+            if ($locationMatches -and [ActionSmoke]::Owner($h) -eq $explorer -and [ActionSmoke]::Class($h) -ceq 'CabinetWClass') { return $h }
         }
     }
     Screenshot $win $Name
