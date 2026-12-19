@@ -1,0 +1,47 @@
+name: Shell real Start reopening and catalogue refresh (QA only)
+on:
+  push:
+    branches: [qa/start-live-snapshot]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/start-live-snapshot'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build exact stable and candidate with QA timing only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $base = Join-Path $env:RUNNER_TEMP 'native-shell-base'
+          git worktree add --detach $base 03ea760c80d1582450d2df09f9031c6b6f926f76
+          python scripts/qa/instrument-reopen.py $base base
+          python scripts/qa/instrument-reopen.py . candidate
+          $env:CARGO_TARGET_DIR=Join-Path $env:RUNNER_TEMP 'shell-abba-build'
+          Push-Location $base
+          try { cargo build --release --locked --bin Shell; if ($LASTEXITCODE) { exit $LASTEXITCODE } }
+          finally { Pop-Location }
+          Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release/Shell.exe') (Join-Path $env:RUNNER_TEMP 'Shell-base.exe')
+          cargo build --release --locked --bin Shell
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release/Shell.exe') (Join-Path $env:RUNNER_TEMP 'Shell-candidate.exe')
+      - name: Test real GUI in A-B-B-A order and refresh/remove/rewrite fixtures
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          & pwsh -NoLogo -NoProfile -STA -File ./scripts/qa/reopen-live.ps1 -Base "$env:RUNNER_TEMP/Shell-base.exe" -Candidate "$env:RUNNER_TEMP/Shell-candidate.exe" -Output evidence
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: shell-reopen-telemetry-no-binaries
+          path: |
+            evidence/**/*.png
+            evidence/results.json
+          if-no-files-found: warn
+          retention-days: 7
