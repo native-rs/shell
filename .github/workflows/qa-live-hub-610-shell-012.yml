@@ -1,0 +1,29 @@
+name: Live stable Hub upgrades official Shell 0.1.1 to 0.1.2
+on:
+  push:
+    branches: [qa/live-hub-610-shell-012]
+permissions:
+  contents: read
+jobs:
+  public-feed:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/qa/live-hub-610-shell-012'
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        hub: ['0.6.10']
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify the two public baselines; update via the real Hub screen and public feed
+        run: ./scripts/qa-live-hub-610-shell-012.ps1 -HubVersion '${{ matrix.hub }}'
+        shell: pwsh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: shell-hub-${{ matrix.hub }}-public-feed-upgrade-proof
+          path: hub-gui-evidence/
+          retention-days: 7
+          if-no-files-found: warn
