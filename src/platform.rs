@@ -1,6 +1,7 @@
 //! Read-only Windows discovery and explicit launches for the selected item.
 //! No default-app registration, elevation, settings writes, or background integration.
 
+use crate::prefs::RunChoice;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -10,6 +11,59 @@ use std::{
 pub enum FolderProvider {
     Path,
     Explorer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunProvider {
+    Windows,
+    Native,
+}
+
+fn run_with(
+    choice: RunChoice,
+    native: impl FnOnce() -> io::Result<()>,
+    windows: impl FnOnce() -> io::Result<()>,
+) -> io::Result<RunProvider> {
+    if choice == RunChoice::Native && native().is_ok() {
+        // Never attempt both after Windows has started the native process. There
+        // is no acknowledgement for its UI, and duplicating it would race.
+        return Ok(RunProvider::Native);
+    }
+    windows()?;
+    Ok(RunProvider::Windows)
+}
+
+#[cfg(test)]
+#[test]
+fn run_choice_only_falls_back_before_acceptance() {
+    assert_eq!(
+        run_with(
+            RunChoice::Windows,
+            || panic!("default must not touch Run"),
+            || Ok(())
+        )
+        .unwrap(),
+        RunProvider::Windows
+    );
+    assert_eq!(
+        run_with(
+            RunChoice::Native,
+            || Ok(()),
+            || panic!("must not duplicate accepted launch")
+        )
+        .unwrap(),
+        RunProvider::Native
+    );
+    for error in [
+        io::ErrorKind::NotFound,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::Unsupported,
+    ] {
+        assert_eq!(
+            run_with(RunChoice::Native, || Err(error.into()), || Ok(())).unwrap(),
+            RunProvider::Windows
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -56,6 +110,9 @@ mod windows {
     // Current full releases retain historical Preview installation names.
     const PATH_ARP: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\native.Path.Rebuilt.Preview_is1";
+    const RUN_ARP: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\native.Run.Preview_is1";
+    const MIN_RUN: [u16; 3] = [0, 2, 2];
     const PATH_MARKER: &[u8] = b"native.Path.Preview";
     const MIN_FULL_PATH: [u16; 3] = [0, 3, 71];
 
@@ -227,8 +284,8 @@ mod windows {
         Ok(())
     }
 
-    fn arp_string(name: &str) -> io::Result<OsString> {
-        let key = wide(OsStr::new(PATH_ARP))?;
+    fn arp_string(arp: &str, name: &str) -> io::Result<OsString> {
+        let key = wide(OsStr::new(arp))?;
         let name = wide(OsStr::new(name))?;
         let mut buffer = vec![0u16; 32_768];
         let mut size = (buffer.len() * size_of::<u16>()) as u32;
@@ -251,9 +308,9 @@ mod windows {
         let text = buffer
             .get(..len)
             .and_then(|v| v.strip_suffix(&[0]))
-            .ok_or_else(|| invalid("Неверная запись установки Path"))?;
+            .ok_or_else(|| invalid("Неверная запись установки native."))?;
         if text.is_empty() || text.contains(&0) {
-            return Err(invalid("Неверная запись установки Path"));
+            return Err(invalid("Неверная запись установки native."));
         }
         Ok(OsString::from_wide(text))
     }
@@ -307,13 +364,13 @@ mod windows {
                     || matches!(part, Component::Normal(c) if !normal_component(c))
             })
         {
-            return Err(invalid("Неверная папка установки Path"));
+            return Err(invalid("Неверная папка установки"));
         }
         let ancestors: Vec<_> = dir.ancestors().collect();
         for ancestor in ancestors.into_iter().rev() {
             let meta = symlink_metadata(ancestor)?;
             if !meta.is_dir() || reparse(&meta) {
-                return Err(invalid("Папка Path проходит через перенаправление"));
+                return Err(invalid("Папка установки проходит через перенаправление"));
             }
         }
         Ok(())
@@ -323,7 +380,7 @@ mod windows {
         // Only the active, enabled SDK provider is eligible. Do not silently
         // switch a different provider registered by the user or Hub.
         let exe = Catalog::current()?.resolve("native.path", Some("path.folder.open"))?;
-        let root = PathBuf::from(arp_string("InstallLocation")?);
+        let root = PathBuf::from(arp_string(PATH_ARP, "InstallLocation")?);
         plain_install_dir(&root)?;
         let current = root.join("current");
         let installed_exe = current.join("Path.exe");
@@ -336,18 +393,19 @@ mod windows {
         )?;
         executable(&root.join("Uninstall.exe"), "Uninstall.exe")?;
         let canonical_exe = canonicalize(&exe)?;
-        let icon = PathBuf::from(arp_string("DisplayIcon")?);
+        let icon = PathBuf::from(arp_string(PATH_ARP, "DisplayIcon")?);
         executable(&icon, "Path.exe")?;
         if canonicalize(installed_exe)? != canonical_exe
             || canonicalize(icon)? != canonical_exe
-            || arp_string("Publisher")? != "native."
-            || arp_string("DisplayName")? != "Path"
+            || arp_string(PATH_ARP, "Publisher")? != "native."
+            || arp_string(PATH_ARP, "DisplayName")? != "Path"
         {
             return Err(invalid("Путь Path не совпадает с записью установки"));
         }
         let [major, minor, patch] = path_file_version(&exe)?;
         if [major, minor, patch] < MIN_FULL_PATH
-            || arp_string("DisplayVersion")? != OsStr::new(&format!("{major}.{minor}.{patch}"))
+            || arp_string(PATH_ARP, "DisplayVersion")?
+                != OsStr::new(&format!("{major}.{minor}.{patch}"))
         {
             return Err(invalid("Не подтверждена версия полной установки Path"));
         }
@@ -422,6 +480,96 @@ mod windows {
         Ok(FolderProvider::Explorer)
     }
 
+    fn resolve_run() -> io::Result<PathBuf> {
+        let catalog = Catalog::current()?;
+        let registered = catalog.resolve("native.run", Some("run.open"))?;
+        let root = PathBuf::from(arp_string(RUN_ARP, "InstallLocation")?);
+        let expected =
+            PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(io::ErrorKind::NotFound)?)
+                .join("Programs")
+                .join("native")
+                .join("Run Preview");
+        plain_install_dir(&root)?;
+        plain_install_dir(&expected)?;
+        if canonicalize(&root)? != canonicalize(expected)? {
+            return Err(invalid("Папка Run не совпадает с текущей установкой"));
+        }
+        let exe = root.join("Run.exe");
+        let uninstaller = root.join("Uninstall.exe");
+        let icon = PathBuf::from(arp_string(RUN_ARP, "DisplayIcon")?);
+        executable(&exe, "Run.exe")?;
+        executable(&registered, "Run.exe")?;
+        executable(&icon, "Run.exe")?;
+        executable(&uninstaller, "Uninstall.exe")?;
+        plain_install_dir(
+            registered
+                .parent()
+                .ok_or_else(|| invalid("У Run нет папки установки"))?,
+        )?;
+        let canonical_exe = canonicalize(&exe)?;
+        let raw_version = arp_string(RUN_ARP, "DisplayVersion")?;
+        let version = raw_version
+            .to_str()
+            .and_then(|v| {
+                let mut parts = v.split('.');
+                let a = parts.next()?.parse().ok()?;
+                let b = parts.next()?.parse().ok()?;
+                let c = parts.next()?.parse().ok()?;
+                (parts.next().is_none() && v == format!("{a}.{b}.{c}")).then_some([a, b, c])
+            })
+            .ok_or_else(|| invalid("Не удалось подтвердить версию Run"))?;
+        if canonicalize(registered)? != canonical_exe
+            || canonicalize(icon)? != canonical_exe
+            || arp_string(RUN_ARP, "Publisher")? != "native."
+            || arp_string(RUN_ARP, "DisplayName")? != "Run Preview"
+            || version < MIN_RUN
+        {
+            return Err(invalid("Не подтверждена установленная версия Run"));
+        }
+        Ok(exe)
+    }
+
+    pub fn run_available() -> bool {
+        resolve_run().is_ok()
+    }
+
+    fn windows_run() -> io::Result<()> {
+        use ::windows::Win32::{
+            System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance},
+            UI::Shell::{IShellDispatch, Shell},
+        };
+        let com = unsafe {
+            CoInitializeEx(
+                null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        if com < 0 {
+            return Err(io::Error::other(format!(
+                "Не удалось открыть «Выполнить» (0x{:08X})",
+                com as u32
+            )));
+        }
+        // Official unmanaged Win32 Shell.FileRun; no simulated Win+R, undocumented
+        // ordinal, command interpreter, change of default handlers, or elevation.
+        let result = (|| {
+            let shell: IShellDispatch = unsafe {
+                CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER)?
+            };
+            unsafe { shell.FileRun() }
+        })();
+        unsafe { CoUninitialize() };
+        result.map_err(io::Error::other)
+    }
+
+    pub fn open_run(choice: RunChoice) -> io::Result<RunProvider> {
+        run_with(
+            choice,
+            || Command::new(resolve_run()?).spawn().map(|_| ()),
+            windows_run,
+        )
+    }
+
     fn resolve_hub() -> io::Result<PathBuf> {
         let exe = Catalog::current()?.resolve("native.hub", Some("hub.open"))?;
         executable(&exe, "Hub.exe")?;
@@ -440,7 +588,8 @@ mod windows {
 
 #[cfg(windows)]
 pub use windows::{
-    hub_available, launch_hub, launch_shortcut, open_home, path_available, start_menu_roots,
+    hub_available, launch_hub, launch_shortcut, open_home, open_run, path_available, run_available,
+    start_menu_roots,
 };
 
 #[cfg(not(windows))]

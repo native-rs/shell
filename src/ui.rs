@@ -2,7 +2,7 @@ use crate::{
     apps_folder,
     catalog::{self, Entry, Matches},
     platform,
-    prefs::{self, Preferences},
+    prefs::{self, Preferences, Routes, RunChoice},
     supervised::Protocol,
 };
 use gpui::{prelude::*, *};
@@ -330,17 +330,30 @@ enum Cmd {
     Pin(usize),
     Home,
     Hub,
-    ToggleProvider,
+    SelectPath(bool),
+    SelectRun(RunChoice),
+    Run,
+    WindowsRun,
+    RouteSettings,
     Close,
     Quit,
+}
+
+enum Outcome {
+    Launched,
+    Preferences(Preferences),
+    Routes(Routes),
 }
 
 struct Scan {
     apps: Vec<Entry>,
     prefs_file: Option<std::path::PathBuf>,
     prefs: Preferences,
+    routes_file: Option<std::path::PathBuf>,
+    routes: Routes,
     issue: Option<String>,
     path_available: bool,
+    run_available: bool,
     hub_available: bool,
 }
 impl Scan {
@@ -353,12 +366,22 @@ impl Scan {
             },
             Err(e) => (None, Preferences::default(), issue(e)),
         };
+        let (routes_file, routes, route_error) = match prefs::routes_path() {
+            Ok(path) => match Routes::load(&path) {
+                Ok(routes) => (Some(path), routes, None),
+                Err(e) => (None, Routes::default(), issue(e)),
+            },
+            Err(e) => (None, Routes::default(), issue(e)),
+        };
         Self {
             apps: apps_folder::discover(),
             prefs_file,
             prefs,
-            issue: config_error,
+            routes_file,
+            routes,
+            issue: config_error.or(route_error),
             path_available: platform::path_available(),
+            run_available: platform::run_available(),
             hub_available: platform::hub_available(),
         }
     }
@@ -381,6 +404,7 @@ struct StartPanel {
     list_focus: FocusHandle,
     root_focus: FocusHandle,
     doing: bool,
+    show_routes: bool,
     issue: Option<String>,
     icons: VecDeque<CachedIcon>,
     loading_icons: bool,
@@ -427,6 +451,7 @@ impl StartPanel {
             list_focus: cx.focus_handle().tab_stop(true),
             root_focus: cx.focus_handle(),
             doing: false,
+            show_routes: false,
             issue: None,
             icons: VecDeque::new(),
             loading_icons: false,
@@ -535,6 +560,16 @@ impl StartPanel {
 
     fn act(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
         match cmd {
+            Cmd::RouteSettings => {
+                self.show_routes = !self.show_routes;
+                if self.show_routes {
+                    self.root_focus.focus(w, cx);
+                } else {
+                    self.query.update(cx, |input, cx| input.focus(w, cx));
+                }
+                cx.notify();
+                return;
+            }
             Cmd::Close => {
                 w.remove_window();
                 return;
@@ -555,6 +590,7 @@ impl StartPanel {
         // Keep both launching and persistence off the window's input thread.
         let mut settings = d.prefs.clone();
         let store = d.prefs_file.clone();
+        let route_store = d.routes_file.clone();
         let target = match cmd {
             Cmd::Launch(i) => d.apps.get(i).map(|a| a.target.clone()),
             _ => None,
@@ -570,10 +606,9 @@ impl StartPanel {
                     return;
                 }
             }
-            Cmd::ToggleProvider if d.path_available || settings.use_path => {
-                settings.use_path = !settings.use_path
-            }
-            Cmd::ToggleProvider => return,
+            Cmd::SelectPath(enabled) if !enabled || d.path_available => settings.use_path = enabled,
+            Cmd::SelectPath(_) => return,
+            Cmd::SelectRun(RunChoice::Native) if !d.run_available => return,
             Cmd::Hub if !d.hub_available => return,
             _ => {}
         }
@@ -584,15 +619,40 @@ impl StartPanel {
             match cmd {
                 Cmd::Launch(_) => {
                     apps_folder::launch(target.as_ref().ok_or(io::ErrorKind::NotFound)?)
-                        .map(|_| None)
+                        .map(|_| Outcome::Launched)
                 }
-                Cmd::Home => platform::open_home(settings.use_path).map(|_| None),
-                Cmd::Hub => platform::launch_hub().map(|_| None),
-                Cmd::Pin(_) | Cmd::ToggleProvider => {
+                Cmd::Home => platform::open_home(settings.use_path).map(|_| Outcome::Launched),
+                Cmd::Hub => platform::launch_hub().map(|_| Outcome::Launched),
+                Cmd::Run | Cmd::WindowsRun => {
+                    let choice = if matches!(cmd, Cmd::WindowsRun) {
+                        RunChoice::Windows
+                    } else {
+                        route_store
+                            .and_then(|path| Routes::load(&path).ok())
+                            .unwrap_or_default()
+                            .run
+                    };
+                    platform::open_run(choice).map(|_| Outcome::Launched)
+                }
+                Cmd::SelectRun(run) => {
+                    let store = route_store.ok_or_else(|| {
+                        io::Error::other("Файл маршрутов недоступен. Он не был изменён.")
+                    })?;
+                    if run == RunChoice::Native && !platform::run_available() {
+                        return Err(io::Error::other(
+                            "Run больше недоступен. По-прежнему используется Windows.",
+                        ));
+                    }
+                    let routes = Routes { run };
+                    routes.save(&store).map(|_| Outcome::Routes(routes))
+                }
+                Cmd::Pin(_) | Cmd::SelectPath(_) => {
                     let store = store.ok_or_else(|| {
                         io::Error::other("Файл настроек недоступен. Он не был изменён.")
                     })?;
-                    settings.save(&store).map(|_| Some(settings))
+                    settings
+                        .save(&store)
+                        .map(|_| Outcome::Preferences(settings))
                 }
                 _ => unreachable!(),
             }
@@ -602,10 +662,15 @@ impl StartPanel {
             let _ = window.update_in(cx, |this, w, cx| {
                 this.doing = false;
                 match result {
-                    Ok(None) => w.remove_window(),
-                    Ok(Some(prefs)) => {
+                    Ok(Outcome::Launched) => w.remove_window(),
+                    Ok(Outcome::Preferences(prefs)) => {
                         if let Some(d) = &mut this.data {
                             d.prefs = prefs;
+                        }
+                    }
+                    Ok(Outcome::Routes(routes)) => {
+                        if let Some(d) = &mut this.data {
+                            d.routes = routes;
                         }
                     }
                     Err(err) => this.issue = Some(format!("Не удалось выполнить действие. {err}")),
@@ -621,7 +686,9 @@ impl StartPanel {
         let k = e.keystroke.key.as_str();
         let modifiers = e.keystroke.modifiers;
         if k == "escape" {
-            if !self.query_text.is_empty() {
+            if self.show_routes {
+                self.act(Cmd::RouteSettings, w, cx);
+            } else if !self.query_text.is_empty() {
                 self.query
                     .update(cx, |field, cx| field.set_value("", w, cx));
                 self.query_text.clear();
@@ -638,13 +705,14 @@ impl StartPanel {
                 w.focus_next(cx)
             }
             cx.stop_propagation();
-        } else if modifiers.control && k == "f" {
+        } else if !self.show_routes && modifiers.control && k == "f" {
             self.query.update(cx, |field, cx| {
                 field.focus(w, cx);
                 field.select_all(w, cx);
             });
             cx.stop_propagation();
-        } else if (self.query.read(cx).is_focused(w) || self.list_focus.is_focused(w))
+        } else if !self.show_routes
+            && (self.query.read(cx).is_focused(w) || self.list_focus.is_focused(w))
             && matches!(k, "up" | "down" | "home" | "end")
             && !self.matches.is_empty()
         {
@@ -659,10 +727,11 @@ impl StartPanel {
             self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
             cx.stop_propagation();
             cx.notify();
-        } else if k == "enter" && self.list_focus.is_focused(w) {
+        } else if !self.show_routes && k == "enter" && self.list_focus.is_focused(w) {
             self.launch_selected(w, cx);
             cx.stop_propagation();
-        } else if modifiers.control
+        } else if !self.show_routes
+            && modifiers.control
             && k == "p"
             && let Some(i) = self.selection.and_then(|i| self.matches.get(i))
         {
@@ -718,6 +787,65 @@ impl StartPanel {
             .icon(icon)
             .disabled(self.doing)
             .on_click(cx.listener(move |this, _, w, cx| this.act(cmd, w, cx)))
+    }
+
+    fn provider_choice(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cmd: Cmd,
+        state: (bool, bool),
+        cx: &Context<Self>,
+    ) -> Button {
+        let (selected, available) = state;
+        Button::new(id, label)
+            .kind(ButtonKind::Quiet)
+            .selected(selected)
+            .disabled(self.doing || !available)
+            .on_click(cx.listener(move |this, _, w, cx| {
+                if !selected {
+                    this.act(cmd, w, cx);
+                }
+            }))
+    }
+
+    fn routes(&self, cx: &Context<Self>) -> Div {
+        let c = NativeTheme::get(cx).tokens.colors;
+        let page = stack()
+            .flex_1()
+            .min_h_0()
+            .px(px(24.))
+            .pt(px(16.))
+            .gap(px(16.))
+            .id("shell-actions-page")
+            .overflow_y_scroll();
+        let wrap = |page| stack().flex_1().min_h_0().child(page);
+        let Some(d) = &self.data else {
+            return wrap(page.child("Читаем параметры…"));
+        };
+        let quiet = |label: &str| {
+            div()
+                .text_size(px(12.))
+                .text_color(gpui_rgb(c.muted))
+                .child(label.to_owned())
+        };
+        let pair = || row().flex_wrap().gap(px(8.));
+        wrap(page.child(quiet("Выбор действует в Shell. Системные сочетания клавиш не меняются."))
+            .child(stack().gap(px(6.))
+                .child(Self::title("Открытие папок", 15.))
+                .child(quiet(if d.prefs.use_path && !d.path_available {
+                    "Path недоступен. Откроется Проводник."
+                } else { "Кнопка «Документы» в Пуске Shell." }))
+                .child(pair().child(self.provider_choice("folders-windows", "Проводник", Cmd::SelectPath(false), (!d.prefs.use_path, d.prefs_file.is_some()), cx))
+                            .child(self.provider_choice("folders-path", "Path", Cmd::SelectPath(true), (d.prefs.use_path, d.path_available && d.prefs_file.is_some()), cx))))
+            .child(stack().gap(px(6.)).pt(px(14.)).border_t_1().border_color(gpui_rgb(c.rule))
+                .child(Self::title("Выполнить", 15.))
+                .child(quiet(if d.routes.run == RunChoice::Native && !d.run_available {
+                    "Run недоступен. Откроется штатное окно Windows."
+                } else { "Run ищет приложения и команды native. Для произвольных команд есть окно Windows." }))
+                .child(pair().child(self.provider_choice("run-windows", "Windows", Cmd::SelectRun(RunChoice::Windows), (d.routes.run == RunChoice::Windows, d.routes_file.is_some()), cx))
+                            .child(self.provider_choice("run-native", "Run", Cmd::SelectRun(RunChoice::Native), (d.routes.run == RunChoice::Native, d.run_available && d.routes_file.is_some()), cx)))
+                .child(self.action("open-windows-run", "Открыть окно Windows", Icon::Open, Cmd::WindowsRun, cx))))
     }
 
     fn rows(
@@ -848,24 +976,47 @@ impl Render for StartPanel {
             .px(px(20.))
             .gap(px(10.))
             .flex_shrink_0()
-            .child(
-                div().flex_1().min_w_0().child(
-                    TextField::new(&self.query)
-                        .icon(Icon::Search)
-                        .clearable("Очистить поиск"),
-                ),
-            );
-        if d.is_some_and(|d| d.hub_available) {
+            .when(self.show_routes, |bar| {
+                bar.child(
+                    IconButton::new("back-from-routes", Icon::Back, "Назад").on_click(
+                        cx.listener(|this, _, w, cx| this.act(Cmd::RouteSettings, w, cx)),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Self::title("Действия Shell", 16.)),
+                )
+            })
+            .when(!self.show_routes, |bar| {
+                bar.child(
+                    div().flex_1().min_w_0().child(
+                        TextField::new(&self.query)
+                            .icon(Icon::Search)
+                            .clearable("Очистить поиск"),
+                    ),
+                )
+            });
+        if !self.show_routes && d.is_some_and(|d| d.hub_available) {
             header = header.child(
                 IconButton::new("hub", Icon::Home, "Открыть Hub")
                     .disabled(self.doing)
                     .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Hub, w, cx))),
             );
         }
-        header = header.child(
-            IconButton::new("close-start", Icon::Dismiss, "Закрыть «Пуск»")
-                .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Close, w, cx))),
-        );
+        header = header
+            .when(!self.show_routes, |bar| {
+                bar.child(
+                    IconButton::new("route-settings", Icon::Settings, "Действия Shell").on_click(
+                        cx.listener(|this, _, w, cx| this.act(Cmd::RouteSettings, w, cx)),
+                    ),
+                )
+            })
+            .child(
+                IconButton::new("close-start", Icon::Dismiss, "Закрыть «Пуск»")
+                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Close, w, cx))),
+            );
         let mut body = stack()
             .flex_1()
             .min_h_0()
@@ -941,27 +1092,19 @@ impl Render for StartPanel {
             .when(d.is_some(), |b| {
                 b.child(self.action("documents", "Документы", Icon::FolderOpen, Cmd::Home, cx))
             })
-            .when(
-                d.is_some_and(|d| d.path_available || d.prefs.use_path),
-                |b| {
-                    let label = if d.is_some_and(|d| d.path_available && d.prefs.use_path) {
-                        "Вернуть Проводник"
-                    } else if d.is_some_and(|d| d.prefs.use_path) {
-                        "Забыть выбор Path"
-                    } else {
-                        "Открывать в Path"
-                    };
-                    b.child(self.action(
-                        "folder-provider",
-                        label,
-                        Icon::ArrowSwap,
-                        Cmd::ToggleProvider,
-                        cx,
-                    ))
-                },
-            )
+            .when(d.is_some(), |b| {
+                b.child(self.action("open-run", "Выполнить", Icon::WindowConsole, Cmd::Run, cx))
+            })
             .child(div().flex_1())
-            .child(self.action("exit-shell", "Выход из Shell", Icon::Dismiss, Cmd::Quit, cx));
+            .child(
+                IconButton::new("exit-shell", Icon::SignOut, "Выход из Shell")
+                    .on_click(cx.listener(|this, _, w, cx| this.act(Cmd::Quit, w, cx))),
+            );
+        let content = if self.show_routes {
+            self.routes(cx)
+        } else {
+            body
+        };
         stack()
             .size_full()
             .rounded(px(8.))
@@ -975,7 +1118,7 @@ impl Render for StartPanel {
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(|this, e, w, cx| this.keys(e, w, cx)))
             .child(header)
-            .child(body)
+            .child(content)
             .when_some(self.issue.as_ref(), |el, issue| {
                 el.child(
                     div()
