@@ -1,5 +1,8 @@
 name: Verify or promote the reviewed Shell 0.1.2 draft
 on:
+  push:
+    branches: [main]
+    paths: [release-approvals/shell-v0.1.2.json]
   workflow_dispatch:
     inputs:
       publish-confirm-tag:
