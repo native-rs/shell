@@ -36,6 +36,11 @@ public static class ActionSmoke {
             (string.IsNullOrEmpty(clazz) || Class(h)==clazz) && (string.IsNullOrEmpty(title) || Title(h)==title)) {++count;found=h;} return true;},IntPtr.Zero);
         return count==1?found:IntPtr.Zero;
     }
+    public static string Windows(uint pid){
+        var result=new StringBuilder();
+        EnumWindows((h,p)=>{if(Owner(h)==pid && IsWindowVisible(h)) result.AppendLine($"{h.ToInt64():X} {Class(h)} {Title(h)}");return true;},IntPtr.Zero);
+        return result.ToString();
+    }
     public static bool Click(IntPtr hwnd,uint process,int x,int y){
         var p=new Point(x,y);
         if(Owner(hwnd)!=process || !ClientToScreen(hwnd,ref p) || !SetCursorPos(p.X,p.Y) || GetAncestor(WindowFromPoint(p),2)!=hwnd) return false;
@@ -111,9 +116,17 @@ function Frame([string]$Name) {
     }
 }
 function Open-Panel {
+    # Let the shell/Explorer finish the previous real close and its taskbar updates.
+    # No retry of a missed click: report it with process/window evidence.
+    Start-Sleep -Milliseconds 400
     Get-ChildItem -LiteralPath $bounds -Filter '*.bounds' | Remove-Item -Force
     if (![TaskbarSmoke]::ClickButton($bar,$proc.Id,'Пуск · Shell')) { throw 'Could not click own Start button.' }
-    $panel=Wait-For 'single live owned Start popup' { [TaskbarSmoke]::OpenPanel($proc.Id,$bar) }
+    $panel=try { Wait-For 'single live owned Start popup' { [TaskbarSmoke]::OpenPanel($proc.Id,$bar) } }
+        catch {
+            Write-Host ("Shell owns after click: `n" + [ActionSmoke]::Windows($proc.Id))
+            Write-Host "Still running=$(!$proc.HasExited), mark HWND=$([TaskbarSmoke]::Button($bar,$proc.Id,'Пуск · Shell')), foreground=$([TaskbarSmoke]::GetForegroundWindow())"
+            throw
+        }
     if (![TaskbarSmoke]::Responsive($panel)) { throw 'Unresponsive popup.' }
     $panel
 }
@@ -173,11 +186,12 @@ function Windows-Documents([IntPtr]$Panel,[string]$Name) {
             if (!$url -or !$url.StartsWith('file:',[StringComparison]::OrdinalIgnoreCase)) { continue }
             $h=[IntPtr]::new([int64]$w.HWND)
             $locationMatches=[uri]::new($url).LocalPath.TrimEnd('\') -ieq $docs.TrimEnd('\')
-            if ($locationMatches -and [ActionSmoke]::Owner($h) -eq $explorer -and [ActionSmoke]::Class($h) -ceq 'CabinetWClass') { return $h }
+            $owner=Get-Process -Id ([ActionSmoke]::Owner($h)) -ErrorAction SilentlyContinue
+            if ($locationMatches -and $owner.Path -ieq (Join-Path $env:SystemRoot 'explorer.exe') -and [ActionSmoke]::Class($h) -ceq 'CabinetWClass') { return $h }
         }
     }
     Screenshot $win $Name
-    Close-Window $win $explorer
+    Close-Window $win ([ActionSmoke]::Owner($win))
     $null=Wait-For 'Shell closes the Documents menu' { ![TaskbarSmoke]::IsWindow($Panel) }
 }
 try {
