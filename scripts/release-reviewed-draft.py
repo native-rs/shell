@@ -160,6 +160,8 @@ def marker_confirmation():
     }, "The separate versioned release marker does not match the reviewed draft.")
     with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as file:
         push = json.load(file)
+    require(all(push.get(flag) is False for flag in ("forced", "created", "deleted")),
+            "Forced pushes and ref creation/deletion cannot authorize a release.")
     before, after = push.get("before", ""), push.get("after", "")
     require(all(re.fullmatch(r"[0-9a-f]{40}", x) and x != "0"*40 for x in (before, after))
             and before != after and after == os.environ.get("GITHUB_SHA"),
