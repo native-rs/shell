@@ -103,10 +103,28 @@ for ($i=1; $i -le 2; $i++) {
         # External reset: only the Process object created as $monitor above; not a
         # name/PID search, no signalling the Shell UI, no unrelated process kill.
         if ($monitor.HasExited -or $monitor.Path -ine $Guard) { throw 'Not our still-running guard.' }
+        # Hold the exact child's process handle before stopping Guard. A Process
+        # resolved by PID can otherwise lose the exit-code handle if the child
+        # exits between the stop and WaitForExit calls.
+        if ($owned.HasExited -or $owned.Path -ine $Shell -or $owned.Handle -eq [IntPtr]::Zero) {
+            throw 'Cannot retain the exact owned child process handle before reset.'
+        }
         $clock=[Diagnostics.Stopwatch]::StartNew()
         $monitor.Kill()
-        if (!$monitor.WaitForExit(3000) -or !$owned.WaitForExit(6000) -or $owned.ExitCode -ne 74) { throw 'External reset did not close the exact owned Shell with lifetime-pipe exit.' }
+        $monitorExited=$monitor.WaitForExit(3000)
+        $childExited=$owned.WaitForExit(6000)
+        $exitCode=if ($childExited) { $owned.ExitCode } else { $null }
         $ms=$clock.ElapsedMilliseconds
+        $proof.last_reset_checkpoint=[ordered]@{
+            cycle=$i; guard_exited=$monitorExited; child_exited=$childExited;
+            child_exit=$exitCode; elapsed_ms=$ms;
+            any_owned_window_left=([TaskbarSmoke]::IsWindow($bar) -or [TaskbarSmoke]::IsWindow($workspace) -or [TaskbarSmoke]::IsWindow($popup))
+        }
+        $proof | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $out 'workspace-proof.json') -Encoding utf8
+        Write-Host ('RESET: '+($proof.last_reset_checkpoint | ConvertTo-Json -Compress))
+        if (!$monitorExited -or !$childExited -or $exitCode -ne 74) {
+            throw 'External reset did not close the exact owned Shell with lifetime-pipe exit.'
+        }
         foreach ($h in $bar,$workspace,$popup) { if ([TaskbarSmoke]::IsWindow($h)) { throw 'An owned window survived reset.' } }
         if ((Test-Path -LiteralPath $sentinel) -or (Stock-Receipt | ConvertTo-Json -Compress) -cne ($before | ConvertTo-Json -Compress)) { throw 'Stock Explorer changed or the synthetic fallback erroneously ran.' }
         $proof.reset_cycles += [ordered]@{cycle=$i;owned_pid=$owned.Id;owned_workspace=$workspace.ToInt64();owned_panel=$bar.ToInt64();owned_start=$popup.ToInt64();external_reset_ms=$ms;child_exit=$owned.ExitCode;stock_unchanged=$true;fallback_not_started=$true}
@@ -114,6 +132,8 @@ for ($i=1; $i -le 2; $i++) {
         Write-Host "PASS: cycle $i external reset took $ms ms and left stock Windows unchanged"
     } finally {
         if (!$monitor.HasExited -and $monitor.Path -ieq $Guard) { $monitor.Kill(); $null=$monitor.WaitForExit(3000) }
+        if ($null -ne $owned) { $owned.Dispose() }
+        $monitor.Dispose()
     }
 }
 [TaskbarSmoke]::RestoreCursor()
