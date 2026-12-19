@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 25
     env:
       CARGO_TERM_COLOR: never
-      SDK: 464e45acd02f2d439414db23b2709c9f49af5260
+      SDK: e35bcb816ac96abe8dcdbe488a73974c11974236
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:

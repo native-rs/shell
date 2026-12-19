@@ -164,6 +164,20 @@ $installed = $false
 $seedHash = $null
 $oldSha = $null
 $priorExe = $null
+function Get-InstalledSnapshot {
+    $fileRows=@(Get-ChildItem -Force -Recurse -LiteralPath $folder | Sort-Object FullName | ForEach-Object {
+        $rel=[IO.Path]::GetRelativePath($folder, $_.FullName)
+        if ($_.PSIsContainer) { "$rel/"; return }
+        "$rel $((Get-FileHash -LiteralPath $_.FullName).Hash)"
+    })
+    $key=Get-Item -LiteralPath $arp
+    $values=@($key.GetValueNames() | Sort-Object | ForEach-Object {
+        [pscustomobject]@{Name=$_;Kind=[string]$key.GetValueKind($_);Value=$key.GetValue($_)}
+    })
+    $userFiles=@($prefs,$shortcut,$marker | ForEach-Object { "$_ $((Get-FileHash -LiteralPath $_).Hash)" })
+    [ordered]@{Payload=$fileRows; Registration=$values; UserFiles=$userFiles} | ConvertTo-Json -Depth 6 -Compress
+}
+
 function Assert-Preserved {
     if ($seedHash -and (!(Test-Path -LiteralPath $prefs) -or (Get-FileHash -LiteralPath $prefs).Hash -cne $seedHash)) {
         throw 'Existing pins/provider preferences changed.'
@@ -202,6 +216,16 @@ try {
         $stop=Start-Process -FilePath $exe -ArgumentList '--disable' -Wait -PassThru
         if ($stop.ExitCode -ne 0 -or !$oldPanel.WaitForExit(7000)) {throw 'Failed to turn off the legacy panel cleanly.'}
         Assert-Stock 'legacy release and rejected active upgrade'
+        # Replacing a busy uninstaller used to leave a new payload registered as 0.1.0.
+        # Allow reads for manifest discovery, deny writes/deletion only, then retry the SAME setup.
+        $before=Get-InstalledSnapshot
+        $held=[IO.File]::Open($uninstall,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        try {
+            $refused=Start-Process -FilePath $Setup -ArgumentList '/silent' -PassThru
+            if (!$refused.WaitForExit(30000) -or $refused.ExitCode -eq 0) { throw 'Expected refusal on locked 0.1.0 uninstaller.' }
+        } finally { $held.Dispose() }
+        if ((Get-InstalledSnapshot) -cne $before) { throw 'Rejected upgrade changed the old install tree, registration, settings, marker or shortcut.' }
+        Assert-Stock 'rejected upgrade with locked uninstaller'
     }
 
     $p = Start-Process -FilePath $Setup -ArgumentList '/silent' -Wait -PassThru
@@ -229,8 +253,22 @@ try {
             $_.Publisher -eq 'native.' -and ($_.DisplayName -eq 'Shell' -or $_.InstallLocation -eq $folder)
         })
         if ($entries.Count -ne 1 -or $entries[0].PSChildName -ine 'native.Shell_is1') {throw 'Duplicated or missing installed Shell registration.'}
-        $shellLinks=@(Get-ChildItem -LiteralPath (Split-Path -Parent $shortcut) -Filter '*.lnk' | Where-Object { $wsh.CreateShortcut($_.FullName).TargetPath -ieq $exe })
-        if ($shellLinks.Count -ne 1 -or $shellLinks[0].FullName -ine $shortcut) { throw 'Expected exactly one installed Shell Start entry.' }
+        # The SDK requests Programs\native. whereas Windows may return the physical
+        # directory as "native". Compare the leaf only AFTER enumerating this exact
+        # parent and keeping only links to the installed EXE. Never deduplicate
+        # by name or discard alternate entries targeting the same program.
+        $linkParent=Split-Path -Parent $shortcut
+        $expectedLeaf=[IO.Path]::GetFileName($shortcut)
+        $links=@(Get-ChildItem -LiteralPath $linkParent -Force -File -Filter '*.lnk' | ForEach-Object {
+            $candidate=$wsh.CreateShortcut($_.FullName)
+            [pscustomobject]@{Name=$_.Name; FullName=$_.FullName; Target=$candidate.TargetPath; Arguments=$candidate.Arguments}
+        })
+        $shellLinks=@($links | Where-Object { $_.Target -ieq $exe })
+        [pscustomobject]@{Requested=$shortcut; ExpectedTarget=$exe; Entries=$links} |
+            ConvertTo-Json -Depth 4 | Tee-Object -FilePath (Join-Path $out 'start-entries.json') | Write-Host
+        if ($shellLinks.Count -ne 1 -or $shellLinks[0].Name -ine $expectedLeaf -or $shellLinks[0].Arguments) {
+            throw 'Expected one Shell.lnk without arguments targeting the installed Shell.exe in the native Start group.'
+        }
     }
 
     if ((Get-Content -LiteralPath $marker -Raw).Trim() -ine $exe) { throw 'Invalid Hub marker' }
@@ -288,6 +326,8 @@ if (Test-Path -LiteralPath $uninstall) { throw 'V3 uninstaller left its own exec
 [pscustomobject]@{
     PreviousOfficialSetupSHA256 = $oldSha
     RejectedWhileOldPanelRunning = [bool]$PreviousSetup
+    LockedOldUninstallerRolledBack = [bool]$PreviousSetup
+    InPlaceSingleStartEntry = [bool]$PreviousSetup
     InPlaceSingleRegistration = [bool]$PreviousSetup
     PreservedUserSettingsSHA256 = $seedHash
     SetupSHA256 = $sha
