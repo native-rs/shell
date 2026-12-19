@@ -6,7 +6,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:GITHUB_REF -cnotin @('refs/heads/main','refs/heads/release/shell-0.1.1') -or $env:GITHUB_REPOSITORY -cne 'native-rs/shell') {
+    $env:GITHUB_REF -cnotin @('refs/heads/main','refs/heads/release/shell-0.1.2') -or $env:GITHUB_REPOSITORY -cne 'native-rs/shell') {
     throw 'Only the disposable hosted Windows Shell job may run this smoke.'
 }
 $Setup = (Resolve-Path -LiteralPath $Setup).Path
@@ -25,11 +25,13 @@ $uninstall = Join-Path $folder 'Uninstall.exe'
 $shortcut = Join-Path $env:APPDATA 'Microsoft/Windows/Start Menu/Programs/native./Shell.lnk'
 $arp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\native.Shell_is1'
 $prefs = Join-Path $env:LOCALAPPDATA 'native/Shell/settings.json'
+$routes = Join-Path $env:LOCALAPPDATA 'native/Shell/routes.json'
 $marker = Join-Path $env:LOCALAPPDATA 'native/components/native.shell.path'
+$linkOff = Join-Path $env:LOCALAPPDATA 'native/components/native.shell.off'
 $pathMarker = Join-Path $env:LOCALAPPDATA 'native/components/native.path.path'
 $pathArp = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\native.Path.Rebuilt.Preview_is1'
 $wsh = New-Object -ComObject WScript.Shell
-foreach ($p in @($folder,$shortcut,$arp,$marker,$prefs,$pathMarker,$pathArp)) {
+foreach ($p in @($folder,$shortcut,$arp,$marker,$linkOff,$prefs,$routes,$pathMarker,$pathArp)) {
     if (Test-Path -LiteralPath $p) { throw "Non-pristine Shell/Path fixture: $p" }
 }
 Add-Type -AssemblyName System.Drawing
@@ -125,7 +127,7 @@ function Assert-Stock([string]$stage) {
 }
 
 function Assert-OwnPackageAbsent {
-    $absent=@($exe,$shortcut,$arp,$marker)
+    $absent=@($exe,$shortcut,$arp,$marker,$routes)
     if (!$seedHash) { $absent += $prefs }
     foreach ($file in $absent) {
         if (Test-Path -LiteralPath $file) { throw "Unexpected Shell install or preferences left at $file" }
@@ -163,7 +165,10 @@ function Save-SetupWindow($p) {
 $installed = $false
 $seedHash = $null
 $oldSha = $null
+$previousVersion = $null
 $priorExe = $null
+$offHash = $null
+$preservedOff = $false
 function Get-InstalledSnapshot {
     $fileRows=@(Get-ChildItem -Force -Recurse -LiteralPath $folder | Sort-Object FullName | ForEach-Object {
         $rel=[IO.Path]::GetRelativePath($folder, $_.FullName)
@@ -174,11 +179,15 @@ function Get-InstalledSnapshot {
     $values=@($key.GetValueNames() | Sort-Object | ForEach-Object {
         [pscustomobject]@{Name=$_;Kind=[string]$key.GetValueKind($_);Value=$key.GetValue($_)}
     })
-    $userFiles=@($prefs,$shortcut,$marker | ForEach-Object { "$_ $((Get-FileHash -LiteralPath $_).Hash)" })
+    $userFiles=@($prefs,$shortcut,$marker,$linkOff | ForEach-Object { "$_ $((Get-FileHash -LiteralPath $_).Hash)" })
     [ordered]@{Payload=$fileRows; Registration=$values; UserFiles=$userFiles} | ConvertTo-Json -Depth 6 -Compress
 }
 
 function Assert-Preserved {
+    if (Test-Path -LiteralPath $routes) { throw 'Shell created a route preference without an explicit user choice.' }
+    if ($offHash -and (!(Test-Path -LiteralPath $linkOff) -or (Get-FileHash -LiteralPath $linkOff).Hash -cne $offHash)) {
+        throw 'Installer unexpectedly re-enabled the Shell link in Hub.'
+    }
     if ($seedHash -and (!(Test-Path -LiteralPath $prefs) -or (Get-FileHash -LiteralPath $prefs).Hash -cne $seedHash)) {
         throw 'Existing pins/provider preferences changed.'
     }
@@ -191,13 +200,16 @@ try {
     if ($PreviousSetup) {
         $previous=(Resolve-Path -LiteralPath $PreviousSetup).Path
         $oldSha=(Get-FileHash -LiteralPath $previous).Hash.ToLowerInvariant()
-        if ($oldSha -cne '2a0283861c95badc1ba7d92d8f134afc6272521c3b3c73f2fd8f10ff31d81ebc') { throw 'Refusing unverified old installer' }
+        $previousVersion='0.1.1'
+        if ([IO.Path]::GetFileName($previous) -cne 'ShellSetup-0.1.1-x64.exe' -or
+            $oldSha -cne '6102c4114b7ee195bb6d6196c4691385fc98384d76cc0cf211238c82dbcdec6c' -or
+            [version]$previousVersion -ge [version]$version) { throw 'Refusing unverified or non-older installer' }
         $old=Start-Process -FilePath $previous -ArgumentList '/silent' -Wait -PassThru
         if ($old.ExitCode -ne 0) { throw 'Legacy installer failed' }
         $installed=$true
         $oldArp=Get-ItemProperty -LiteralPath $arp
-        if ($oldArp.DisplayVersion -cne '0.1.0' -or $oldArp.InstallLocation -ine $folder -or (Get-Content -LiteralPath $marker -Raw).Trim() -ine $exe) {
-            throw 'Genuine 0.1.0 was not registered at the original location.'
+        if ($oldArp.DisplayVersion -cne $previousVersion -or $oldArp.InstallLocation -ine $folder -or (Get-Content -LiteralPath $marker -Raw).Trim() -ine $exe) {
+            throw "Genuine $previousVersion was not registered at the original location."
         }
         $priorExe=(Get-FileHash -LiteralPath $exe).Hash
         [void](New-Item -ItemType Directory -Force -Path (Split-Path -Parent $prefs))
@@ -206,23 +218,25 @@ try {
         # A running old panel must stay alive if an installer is opened over it.
         $oldPanel=Start-Process -FilePath $exe -PassThru
         for ($i=0;$i -lt 100 -and !$oldPanel.HasExited -and ![SetupObservation]::Panel($oldPanel.Id);$i++) { Start-Sleep -Milliseconds 100 }
-        if ($oldPanel.HasExited -or ![SetupObservation]::Panel($oldPanel.Id)) { throw 'Public 0.1.0 did not open its panel.' }
+        if ($oldPanel.HasExited -or ![SetupObservation]::Panel($oldPanel.Id)) { throw "Public $previousVersion did not open its panel." }
         $blocked=Start-Process -FilePath $Setup -ArgumentList '/silent' -PassThru
         if (!$blocked.WaitForExit(20000) -or $blocked.ExitCode -eq 0 -or $oldPanel.HasExited -or
-            (Get-FileHash -LiteralPath $exe).Hash -cne $priorExe -or (Get-ItemProperty -LiteralPath $arp).DisplayVersion -cne '0.1.0') {
-            throw 'Upgrade did not fail cleanly with active 0.1.0.'
+            (Get-FileHash -LiteralPath $exe).Hash -cne $priorExe -or (Get-ItemProperty -LiteralPath $arp).DisplayVersion -cne $previousVersion) {
+            throw "Upgrade did not fail cleanly with active $previousVersion."
         }
         Assert-Preserved
         $stop=Start-Process -FilePath $exe -ArgumentList '--disable' -Wait -PassThru
         if ($stop.ExitCode -ne 0 -or !$oldPanel.WaitForExit(7000)) {throw 'Failed to turn off the legacy panel cleanly.'}
         Assert-Stock 'legacy release and rejected active upgrade'
-        # Replacing a busy uninstaller used to leave a new payload registered as 0.1.0.
+        [IO.File]::WriteAllBytes($linkOff, [byte[]]::new(0))
+        $offHash=(Get-FileHash -LiteralPath $linkOff).Hash
+        # Replacing a busy uninstaller used to leave a new payload registered as the old version.
         # Allow reads for manifest discovery, deny writes/deletion only, then retry the SAME setup.
         $before=Get-InstalledSnapshot
         $held=[IO.File]::Open($uninstall,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
         try {
             $refused=Start-Process -FilePath $Setup -ArgumentList '/silent' -PassThru
-            if (!$refused.WaitForExit(30000) -or $refused.ExitCode -eq 0) { throw 'Expected refusal on locked 0.1.0 uninstaller.' }
+            if (!$refused.WaitForExit(30000) -or $refused.ExitCode -eq 0) { throw "Expected refusal on locked $previousVersion uninstaller." }
         } finally { $held.Dispose() }
         if ((Get-InstalledSnapshot) -cne $before) { throw 'Rejected upgrade changed the old install tree, registration, settings, marker or shortcut.' }
         Assert-Stock 'rejected upgrade with locked uninstaller'
@@ -248,6 +262,10 @@ try {
     Assert-Stock 'install'
     if ($PreviousSetup) {
         Assert-Preserved
+        $preservedOff=$true
+        # Further checks exercise direct local launch. Remove the test-only opt-out.
+        Remove-Item -LiteralPath $linkOff
+        $offHash=$null
         if ($expectedBinary -ceq $priorExe) { throw 'Expected a different application binary after upgrade.' }
         $entries=@(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | ForEach-Object {Get-ItemProperty -LiteralPath $_.PSPath} | Where-Object {
             $_.Publisher -eq 'native.' -and ($_.DisplayName -eq 'Shell' -or $_.InstallLocation -eq $folder)
@@ -324,12 +342,15 @@ Assert-Preserved
 if (!$again.WaitForExit(5000) -or $again.ExitCode -ne 0) { throw 'Uninstall did not close the active panel cleanly' }
 if (Test-Path -LiteralPath $uninstall) { throw 'V3 uninstaller left its own executable.' }
 [pscustomobject]@{
+    PreviousOfficialVersion = $previousVersion
     PreviousOfficialSetupSHA256 = $oldSha
     RejectedWhileOldPanelRunning = [bool]$PreviousSetup
     LockedOldUninstallerRolledBack = [bool]$PreviousSetup
     InPlaceSingleStartEntry = [bool]$PreviousSetup
     InPlaceSingleRegistration = [bool]$PreviousSetup
     PreservedUserSettingsSHA256 = $seedHash
+    NoImplicitRoutePreferences = $true
+    PreservedLinkDisabled = $preservedOff
     SetupSHA256 = $sha
     Version = $version
     ExplorerPid = $stockPid
