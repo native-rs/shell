@@ -6,7 +6,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:GITHUB_REF -cnotin @('refs/heads/main','refs/heads/release/shell-0.1.2') -or $env:GITHUB_REPOSITORY -cne 'native-rs/shell') {
+    $env:GITHUB_REF -cnotin @('refs/heads/main','refs/heads/release/shell-0.1.3') -or $env:GITHUB_REPOSITORY -cne 'native-rs/shell') {
     throw 'Only the disposable hosted Windows Shell job may run this smoke.'
 }
 $Setup = (Resolve-Path -LiteralPath $Setup).Path
@@ -200,10 +200,12 @@ try {
     if ($PreviousSetup) {
         $previous=(Resolve-Path -LiteralPath $PreviousSetup).Path
         $oldSha=(Get-FileHash -LiteralPath $previous).Hash.ToLowerInvariant()
-        $previousVersion='0.1.1'
-        if ([IO.Path]::GetFileName($previous) -cne 'ShellSetup-0.1.1-x64.exe' -or
-            $oldSha -cne '6102c4114b7ee195bb6d6196c4691385fc98384d76cc0cf211238c82dbcdec6c' -or
-            [version]$previousVersion -ge [version]$version) { throw 'Refusing unverified or non-older installer' }
+        $previousVersion = switch -CaseSensitive ([IO.Path]::GetFileName($previous)) {
+            'ShellSetup-0.1.1-x64.exe' { if ($oldSha -cne '6102c4114b7ee195bb6d6196c4691385fc98384d76cc0cf211238c82dbcdec6c') { throw 'Incorrect public 0.1.1 setup.' }; '0.1.1' }
+            'ShellSetup-0.1.2-x64.exe' { if ($oldSha -cne '6a051008861aea057ac462405972177c6a20c005dada747bd500ba88d009e317') { throw 'Incorrect public 0.1.2 setup.' }; '0.1.2' }
+            default { throw 'Unsupported upgrade fixture.' }
+        }
+        if ([version]$previousVersion -ge [version]$version) { throw 'Expected an older public installer.' }
         $old=Start-Process -FilePath $previous -ArgumentList '/silent' -Wait -PassThru
         if ($old.ExitCode -ne 0) { throw 'Legacy installer failed' }
         $installed=$true
@@ -309,6 +311,12 @@ try {
     }
     Check-Code $exe '--status' 3
     Check-Code $exe '--disable' 0
+    if ($previousVersion -ceq '0.1.2') {
+        & pwsh -NoLogo -NoProfile -STA -File (Join-Path $PSScriptRoot 'qa/installed-start-search.ps1') -Exe $exe -Output (Join-Path $out 'start-enter') -PreferencesSHA $seedHash
+        if ($LASTEXITCODE) {throw 'Actual Enter did not launch the expected shortcut after update.'}
+        Assert-Preserved
+        Assert-Stock 'search via actual installed Start'
+    }
     & pwsh -NoLogo -NoProfile -STA -File (Join-Path $PSScriptRoot 'smoke-bottom-bar.ps1') -Session -Exe $exe -Output (Join-Path $out 'installed')
     if ($LASTEXITCODE) { throw 'Installed taskbar/Start smoke failed' }
     Check-Code $exe '--status' 3

@@ -1,7 +1,7 @@
 {
   "id":"native.shell",
   "name":"Shell",
-  "version":"0.1.2",
+  "version":"0.1.3",
   "summary":"Пуск и панель окон рядом с Проводником Windows",
   "exe":"Shell.exe",
   "dir":"native\\Shell",

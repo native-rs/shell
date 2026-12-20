@@ -10,7 +10,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $supervised = $GuardExe -or $FallbackFixture
 $kitBranch = $env:GITHUB_REF -ceq 'refs/heads/qa/windows-11-preview-kit'
-$installBranch = ($env:GITHUB_REF -cin @('refs/heads/main','refs/heads/release/shell-0.1.2')) -and $Session -and !$supervised -and !$PackageLauncher
+$installBranch = ($env:GITHUB_REF -cin @('refs/heads/main','refs/heads/release/shell-0.1.3')) -and $Session -and !$supervised -and !$PackageLauncher
 $ownerBranch = $env:GITHUB_REF -ceq 'refs/heads/qa/shell-session-ownership'
 if ($OwnershipCase -and (!$ownerBranch -or !$Session -or !$supervised -or $PackageLauncher)) {
     throw 'Only the disposable ownership smoke may send session messages or close its own guard.'
