@@ -1,0 +1,11 @@
+{
+  "operation": "publish-reviewed-ci-artifact-as-latest",
+  "tag": "v0.1.3",
+  "source_commit": "cce934a5267ec933f1ba3875a0e521318f034bef",
+  "setup_run": 50631504228,
+  "artifact": 17368587044,
+  "artifact_sha256": "3cb90ae59be57109b43dcaa6b16f9e0cb610c7d06c94dcee210e1e174b0a8754",
+  "installer_sha256": "878f5e252be783297125fec84094a4b4862001da010711129cd636696e06f6be",
+  "reviewed_publisher_commit": "1792816d58c44eda303d05b4a8a66b89b7ea7b74",
+  "read_only_verification_run": 50632931907
+}
