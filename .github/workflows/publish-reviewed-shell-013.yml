@@ -1,0 +1,43 @@
+name: Verify and publish the reviewed Shell 0.1.3 package
+on:
+  push:
+    branches: [main, release-approve/shell-v0.1.3]
+    paths:
+      - .github/workflows/publish-reviewed-shell-013.yml
+      - scripts/publish-reviewed-shell-013.py
+      - release-approvals/shell-v0.1.3.json
+
+permissions: {}
+concurrency:
+  group: shell-reviewed-release-013
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/release-approve/shell-v0.1.3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -B scripts/publish-reviewed-shell-013.py verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+  publish:
+    if: github.repository == 'native-rs/shell' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -B scripts/publish-reviewed-shell-013.py publish
+        env:
+          GH_TOKEN: ${{ github.token }}
