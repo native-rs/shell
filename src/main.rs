@@ -20,6 +20,8 @@ mod taskbar_model;
 mod taskbar_win;
 #[cfg(windows)]
 mod ui;
+#[cfg(all(windows, feature = "workspace-lab"))]
+mod workspace;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -43,7 +45,9 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     let mode = arg.as_deref().unwrap_or("--enable");
-    let supervised = mode == "--supervised-session-preview";
+    let workspace_preview =
+        cfg!(feature = "workspace-lab") && mode == "--supervised-workspace-preview";
+    let supervised = workspace_preview || mode == "--supervised-session-preview";
     let session = supervised || matches!(mode, "--session-preview" | "--enable");
     if !session && !matches!(mode, "--running-windows-preview" | "--launcher-only") {
         return std::process::ExitCode::from(session_control::command(mode).unwrap_or(1));
@@ -62,7 +66,7 @@ fn main() -> std::process::ExitCode {
         };
     }
     if session {
-        return ui::run_session(supervised);
+        return ui::run_session(supervised, workspace_preview);
     }
     if mode == "--running-windows-preview" {
         if let Err(error) = taskbar_win::show_preview() {
