@@ -128,7 +128,7 @@ pub fn discover() -> Vec<Entry> {
 
 pub fn launch(target: &Target) -> io::Result<()> {
     match target {
-        Target::Shortcut(path) => crate::platform::launch_shortcut(path),
+        Target::Shortcut { path, stamp } => crate::platform::launch_shortcut(path, stamp),
         Target::Packaged(id) => {
             let _apartment = Apartment::new().map_err(io::Error::other)?;
             // This requests ordinary user activation of a current AppsFolder
@@ -161,7 +161,7 @@ impl Drop for Dc {
 
 fn icon_apartment(target: &Target, pixels: i32, dc: &Dc) -> Option<Arc<RenderImage>> {
     let item = match target {
-        Target::Shortcut(path) => shortcut_item(path),
+        Target::Shortcut { path, .. } => shortcut_item(path),
         Target::Packaged(id) => package_item(id),
     }?;
     let factory = item.cast::<IShellItemImageFactory>().ok()?;
@@ -251,6 +251,41 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    /// Limited to a disposable interactive CI runner with an explicit QA opt-in.
+    #[test]
+    #[ignore = "Starts one built-in Windows application on the opted-in hosted QA runner"]
+    fn packaged_launch_round_trip() {
+        assert_eq!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+            Ok("github-hosted")
+        );
+        assert_eq!(
+            std::env::var("NATIVE_SHELL_PACKAGE_ACTIVATION").as_deref(),
+            Ok("1")
+        );
+        let missing = Target::Packaged("NativeMissing_0000000000000!Absent".to_string());
+        assert_eq!(
+            launch(&missing).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let id = {
+            let _sta = Apartment::new().expect("shell STA");
+            let entries = packages().expect("enumerate AppsFolder");
+            [
+                "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+                "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+                "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+            ]
+            .into_iter()
+            .find_map(|expected| {
+                entries.iter().find(|(id, _)| id.eq_ignore_ascii_case(expected)).map(|(id, _)| id.clone())
+            })
+            .expect("no approved first-party application available; packaged activation unverified")
+        };
+        launch(&Target::Packaged(id.clone())).expect("Windows must acknowledge activation");
+        println!("Activated exact AppsFolder identity: {id}");
+    }
+
     #[test]
     #[ignore = "Reads the installed app catalog and real icons in an interactive Windows session"]
     fn installed_apps_fixture() {
@@ -264,7 +299,7 @@ mod tests {
 
         let links: Vec<_> = catalog
             .iter()
-            .filter(|app| matches!(app.target, Target::Shortcut(_)))
+            .filter(|app| matches!(app.target, Target::Shortcut { .. }))
             .take(48)
             .map(|app| (app.id.clone(), app.target.clone()))
             .collect();
@@ -285,7 +320,7 @@ mod tests {
             .iter()
             .filter_map(|app| match &app.target {
                 Target::Packaged(id) => Some((id.clone(), app.target.clone())),
-                Target::Shortcut(_) => None,
+                Target::Shortcut { .. } => None,
             })
             .collect();
         if packages.is_empty() {
