@@ -1025,7 +1025,7 @@ impl StartPanel {
             .disabled(self.doing || !self.fresh_settings || !available)
             .on_click(cx.listener(move |this, _, w, cx| {
                 if !selected {
-                    this.act(cmd, w, cx);
+                    this.act(cmd.clone(), w, cx);
                 }
             }))
     }
