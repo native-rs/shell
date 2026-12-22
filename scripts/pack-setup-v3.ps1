@@ -29,7 +29,7 @@ $stage = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()
 try {
     Copy-Item -LiteralPath $Shell -Destination (Join-Path $stage.FullName 'Shell.exe')
     Copy-Item -LiteralPath (Join-Path $repo 'THIRD_PARTY_NOTICES.md') -Destination $stage.FullName
-    foreach ($rel in 'assets/gpui-apache.txt','vendor/native-ui/src/gpui_kit/INPUT-LICENSE','vendor/native-ui/icons/LICENSE','vendor/native-ui/assets/fonts/OFL.txt') {
+    foreach ($rel in 'assets/gpui-apache.txt','assets/licenses/INPUT-LICENSE','assets/licenses/Fluent-LICENSE.txt','assets/licenses/Inter-OFL.txt') {
         $dest = Join-Path $stage.FullName (Split-Path $rel -Parent)
         [void](New-Item -ItemType Directory -Force -Path $dest)
         Copy-Item -LiteralPath (Join-Path $repo $rel) -Destination $dest

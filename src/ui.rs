@@ -31,6 +31,11 @@ const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(120);
 const SNAPSHOT_MAX_APPS: usize = 4_096;
 const SNAPSHOT_MAX_TEXT_BYTES: usize = 2 * 1_024 * 1_024;
 
+/// Same short component id Hub uses in the shared look; no Hub or startup service required.
+pub(crate) fn shell_profile() -> Profile {
+    Profile::from_stored_for(&native_ui::look(), "shell")
+}
+
 fn install_start_catalog(cx: &mut App) {
     let catalog = cx.new(|_| StartCatalog::default());
     cx.set_global(StartCatalogHandle(catalog));
@@ -89,7 +94,7 @@ pub fn run_session(supervised: bool) -> std::process::ExitCode {
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
-            init(Profile::DEFAULT, cx);
+            init(shell_profile(), cx);
             install_start_catalog(cx);
             let (tx, rx) = async_channel::bounded(1);
             if let Some(protocol) = session_protocol.as_ref() {
@@ -191,7 +196,7 @@ pub fn run_session(supervised: bool) -> std::process::ExitCode {
 
 pub fn run() {
     gpui_platform::application().run(|cx| {
-        init(Profile::DEFAULT, cx);
+        init(shell_profile(), cx);
         install_start_catalog(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

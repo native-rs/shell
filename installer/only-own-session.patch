@@ -1,21 +1,24 @@
 --- a/crates/native-setup/src/install.rs
 +++ b/crates/native-setup/src/install.rs
-@@ -141,6 +141,10 @@
-         return Err("Не найдена папка прежней установки. Файлы не изменены.".into());
-     }
+@@ -143,6 +143,10 @@
      std::fs::create_dir_all(folder).map_err(disk)?;
-+    // The usual SDK workspace is created below. Do not adopt a populated unowned folder.
-+    if open_arp()?.is_none() && std::fs::read_dir(folder).map_err(disk)?.next().is_some() {
+     let mut existing_arp = open_arp()?;
+     let first = existing_arp.is_none();
++    // Shell never adopts an unrelated populated directory.
++    if first && std::fs::read_dir(folder).map_err(disk)?.next().is_some() {
 +        return Err("Для Shell нужна пустая папка.".into());
 +    }
-     let mut work = crate::payload_tx::Workspace::new(folder)
-         .map_err(|e| format!("Не удалось открыть рабочую папку обновления: {e}"))?;
-     let mut existing_arp = open_arp()?;
-@@ -217,14 +221,16 @@
+     #[cfg(target_pointer_width = "64")]
+     let (earlier, legacy) = match previous(folder, &manifest, !first) {
+         Ok(m) => (m, None),
+@@ -228,17 +232,16 @@
      .map_err(disk)?;
      replacements.push((PathBuf::from(UNINSTALLER), next_uninstaller));
      progress(Step::Closing);
--    let was_running = match win::close_programs(folder, manifest.patient || earlier.patient) {
+-    let patient = manifest.patient || earlier.patient;
+-    #[cfg(target_pointer_width = "64")]
+-    let patient = patient || legacy.is_some();
+-    let was_running = match win::close_programs(folder, patient) {
 -        Ok(closed) => !closed.is_empty(),
 -        Err(_) => {
 -            return Err(format!(
@@ -23,7 +26,7 @@
 -            ));
 -        }
 -    };
-+    // Do not close windows by directory. The old panel must be disabled explicitly.
++    // Never close programs by folder. Let the owner disable this Shell explicitly.
 +    if !earlier.id.is_empty() {
 +        use std::os::windows::fs::OpenOptionsExt;
 +        let exe = folder.join(&manifest.exe);
@@ -36,7 +39,7 @@
  
      progress(Step::Replacing);
      let exe = folder.join(relative(&manifest.exe).unwrap_or_default());
-@@ -368,12 +374,7 @@
+@@ -394,12 +397,7 @@
  ) -> Result<(), String> {
      let exe = folder.join(relative(&manifest.exe).unwrap_or_default());
      progress(Step::Closing);
@@ -46,7 +49,7 @@
 -            manifest.name
 -        ));
 -    }
-+    // The unregister hook below closes only this Shell session.
++    // Only the Shell unregister hook below closes the owned Shell session.
      // The main program is still available to restore its OS integrations. Treat that
      // hook as a prerequisite, before any best-effort undo or SDK-owned removal.
      if !manifest.unregister.is_empty() {
