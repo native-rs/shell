@@ -4,7 +4,7 @@
 
 **[Скачать Shell для Windows x64](https://github.com/native-rs/shell/releases/latest)** · [Интерфейс Shell в Design](https://github.com/native-rs/design/blob/main/docs/released-ui.md#shell)
 
-[Поиск в меню Shell 0.1.3](docs/screenshots/shell-0.1.3.png) · [Источник](https://github.com/native-rs/shell/actions/runs/50631504228/artifacts/17369160038). На кадре тестовые ярлыки с похожими названиями; обрезаны только поля рабочего стола. Контрольная сумма установщика из проверки совпадает с EXE в выпуске 0.1.3.
+[Поиск в установленном Shell 0.1.4](docs/screenshots/shell-0.1.4.png) · [Проверка обновления с 0.1.3](https://github.com/native-rs/shell/actions/runs/50987784523/job/157414793635) · [Исходный снимок и журнал](https://github.com/native-rs/shell/actions/runs/50987784523/artifacts/17517741761). Розовым выделен выбранный результат: в профиле стенда этот акцент задан именно для Shell. На снимке тестовые ярлыки; версия и контрольная сумма установщика совпадают с [публичным выпуском](https://github.com/native-rs/shell/releases/tag/v0.1.4).
 
 Это не замена оболочки входа в Windows. Системные «Пуск», панель задач, Alt+Tab, Win+E, ассоциации и вход в Windows не меняются. Автозапуска нет.
 
