@@ -4,7 +4,7 @@
     [Parameter(Mandatory)][ValidatePattern("^[0-9a-fA-F]{64}$")][string]$PreferencesSHA
 )
 $ErrorActionPreference = 'Stop'
-if ($env:GITHUB_REPOSITORY -cne 'native-rs/shell' -or $env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REF -cnotin @('refs/heads/main','refs/heads/release/shell-0.1.3') -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or ![Environment]::UserInteractive) {
+if ($env:GITHUB_REPOSITORY -cne 'native-rs/shell' -or $env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_EVENT_NAME -cne 'push' -or $env:GITHUB_REF -cnotin @('refs/heads/main','refs/heads/release/shell-0.1.4') -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or ![Environment]::UserInteractive) {
     throw 'Disposable hosted Windows Shell setup fixture required.'
 }
 $Mode='candidate'
