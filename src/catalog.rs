@@ -432,7 +432,7 @@ mod tests {
         .map(|(i, name)| Entry {
             id: i.to_string(),
             name: name.into(),
-            target: Target::Shortcut(PathBuf::from(i.to_string())),
+            target: shortcut(i.to_string()),
             aliases: Vec::new(),
         })
         .collect();
