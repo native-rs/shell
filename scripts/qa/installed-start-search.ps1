@@ -81,6 +81,13 @@ function Send-Owned([string]$keys) {
 $proc=$null
 $rows=@()
 try {
+    # This disposable profile has no existing shared choice; an unrelated application's
+    # choice must never recolor Shell. No Hub process or install is needed.
+    $look=Join-Path $env:LOCALAPPDATA 'native/core/look.v1.txt'
+    if (Test-Path -LiteralPath $look) { throw 'Refusing to overwrite an existing shared look.' }
+    $null=New-Item -ItemType Directory -Force (Split-Path -Parent $look)
+    $fixtureLook="theme=light`naccent.shell=rose`naccent.run=green`n"
+    [IO.File]::WriteAllText($look,$fixtureLook,[Text.UTF8Encoding]::new($false))
     $proc=Start-Process -FilePath $Exe -PassThru
     $bar=Wait-For 'actual Shell bar' { if ($proc.HasExited) { throw 'Shell quit early.' }; [TaskbarSmoke]::Preview($proc.Id) }
     foreach ($case in @('literal','two-spaces','prefix','reverse')) {
@@ -98,6 +105,21 @@ try {
         Send-Owned '^f'
         Send-Owned $typed
         Screenshot $panel $case
+        if ($case -eq 'literal') {
+            # Selected row in current Design light: #DADADA mixed at .13 with Rose #A3324A.
+            # Check enough physical pixels that an icon or antialiased glyph cannot pass.
+            $shot=[Drawing.Bitmap]::new((Join-Path $out 'literal.png'))
+            try {
+                $hits=0
+                for ($y=0; $y -lt $shot.Height; $y+=4) {
+                    for ($x=0; $x -lt $shot.Width; $x+=4) {
+                        $px=$shot.GetPixel($x,$y)
+                        if ([math]::Abs($px.R-211) -le 1 -and [math]::Abs($px.G-196) -le 1 -and [math]::Abs($px.B-199) -le 1) { $hits++ }
+                    }
+                }
+                if ($hits -lt 100) { throw "Installed Start did not paint selected row with the saved Shell accent ($hits samples)." }
+            } finally { $shot.Dispose() }
+        }
         $before=if(Test-Path -LiteralPath $receipt){@(Get-Content -LiteralPath $receipt).Count}else{0}
         Send-Owned '{ENTER}'
         $null=Wait-For 'exactly one new fixture receipt' {
@@ -118,6 +140,10 @@ try {
     if($proc -and !$proc.HasExited){
         $disable=Start-Process $Exe -ArgumentList '--disable' -Wait -PassThru
         if ($disable.ExitCode -ne 0 -or !$proc.WaitForExit(6000)) {throw 'Could not close the owned Shell.'}
+    }
+    if ($fixtureLook -and (Test-Path -LiteralPath $look)) {
+        if ([IO.File]::ReadAllText($look) -cne $fixtureLook) { throw 'Shell rewrote the shared preferences.' }
+        Remove-Item -LiteralPath $look
     }
     foreach ($path in @($linkPath)+$otherLinks) {
         if ((Test-Path -LiteralPath $path) -and $ws.CreateShortcut($path).TargetPath -ieq $fixture) { Remove-Item -LiteralPath $path }

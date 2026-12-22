@@ -3,7 +3,7 @@ use crate::taskbar_model::{
     self, Facts, Identity, Intent, MAX_WINDOWS, Model, Observation, Ticket,
 };
 use crate::{supervised::Protocol, taskbar_layout::Layout};
-use native_ui::{Rgb, Theme};
+use native_ui::Rgb;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
@@ -450,7 +450,7 @@ impl Paint {
         }
         let bg = unsafe { GetSysColor(COLOR_WINDOW) };
         let dark = (bg & 0xFF) + ((bg >> 8) & 0xFF) + ((bg >> 16) & 0xFF) < 384;
-        let theme = if dark { Theme::DARK } else { Theme::LIGHT };
+        let theme = crate::ui::shell_profile().theme(dark);
         let c = theme.colors;
         let rgb = |color: Rgb| {
             u32::from(color.0) | (u32::from(color.1) << 8) | (u32::from(color.2) << 16)
@@ -827,7 +827,7 @@ impl Preview {
         r.left += inset + size + self.layout.px(7);
         r.right -= inset;
         self.draw_text(dc, &mut r, &tile.caption, self.paint.ink, DT_LEFT);
-        // No app-logo backplates: only a small neutral bar beneath the active task.
+        // No app-logo backplates: only a small accent mark beneath the active task.
         let half = self.layout.px(if task.active {
             10
         } else if task.minimized {
